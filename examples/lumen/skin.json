@@ -1,0 +1,23 @@
+{
+  "id": "lumen",
+  "brand_en": "KEEL",
+  "brand_ar": "كيل",
+  "title_en": "LUMEN RUN",
+  "title_ar": "سباق النور",
+  "subtitle_en": "PEDAL TO DIVE",
+  "subtitle_ar": "بدّل للغوص",
+  "default_language": "en",
+  "hull_color": [1.0, 0.4, 0.06],
+  "accent_color": [0.9, 0.5, 0.06],
+  "glow_color": [0.1, 0.8, 1.0],
+  "surface_water_color": [0.008, 0.12, 0.20],
+  "abyss_water_color": [0.01, 0.02, 0.125],
+  "logo_path": null,
+  "zones": [
+    { "en": "SUN GATE", "ar": "بوابة الشمس" },
+    { "en": "KELP FOREST", "ar": "غابة الأعشاب" },
+    { "en": "BLUE ARCH", "ar": "القوس الأزرق" },
+    { "en": "MIDNIGHT", "ar": "منتصف الليل" },
+    { "en": "LAST LIGHT", "ar": "آخر ضوء" }
+  ]
+}
