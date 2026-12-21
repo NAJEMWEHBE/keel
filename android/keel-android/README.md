@@ -2,7 +2,11 @@
 
 Use PowerShell with a JDK 11+ on PATH. Run `./build-apk.ps1 -TestOnly` for the
 standalone JVM suite. For an APK, install Android platform 34 and Build Tools
-34.0.0, set ANDROID_HOME or pass -Sdk, and supply the matching Rust JNI library
+35.0.0 or newer. D8 in 34.0.0 can crash on JDK 21 and 25. The script picks the
+newest installed stable Build Tools version and warns if only older versions
+are available. Pass `-BuildTools 35.0.0` to select a specific version.
+
+Set ANDROID_HOME or pass -Sdk, and supply the matching Rust JNI library
 at `jniLibs/arm64-v8a/libkeel_android.so`. Run `./build-apk.ps1` to build
 `build/keel.apk`. Each invocation uses a fresh local test signing key. Uninstall
 a previous test build before installing a differently signed APK.

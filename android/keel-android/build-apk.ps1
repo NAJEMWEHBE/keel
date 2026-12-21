@@ -7,7 +7,7 @@ param(
     [string]$JniLibsDir = "$PSScriptRoot/jniLibs",
     [string]$OutApk = "$PSScriptRoot/build/keel.apk",
     [string]$Sdk = $env:ANDROID_HOME,
-    [string]$BuildTools = '34.0.0',
+    [string]$BuildTools,
     [switch]$TestOnly
 )
 $ErrorActionPreference = 'Stop'
@@ -37,6 +37,17 @@ try {
     }
     if ($TestOnly) { return }
     if (!$Sdk) { $Sdk = $env:ANDROID_SDK_ROOT }
+    if (!$Sdk) { throw 'Set ANDROID_HOME or ANDROID_SDK_ROOT, or pass -Sdk' }
+    if (!$BuildTools) {
+        $BuildTools = Get-ChildItem -LiteralPath "$Sdk/build-tools" -Directory |
+            Where-Object { $_.Name -match '^\d+\.\d+\.\d+$' } |
+            Sort-Object { [version]$_.Name } -Descending |
+            Select-Object -First 1 -ExpandProperty Name
+        if (!$BuildTools) { throw 'Install Android SDK Build Tools 35.0.0 or newer, or pass -BuildTools' }
+        if ([version]$BuildTools -lt [version]'35.0.0') {
+            Write-Warning "Using Build Tools $BuildTools. Install 35.0.0 or newer for JDK 21/25."
+        }
+    }
     $tools = "$Sdk/build-tools/$BuildTools"
     $platform = "$Sdk/platforms/android-34/android.jar"
     $aapt = "$tools/aapt2.exe"

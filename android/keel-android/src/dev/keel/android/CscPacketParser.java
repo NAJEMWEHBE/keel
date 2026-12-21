@@ -37,16 +37,18 @@ public final class CscPacketParser {
         }
 
         public int update(int count, int ticks, long now) {
-            if (time >= 0) {
-                int dt = (ticks - time) & 0xffff;
-                int dr = (count - revs) & 0xffff;
-                if (dt == 0 || dr == 0) return rpmX10(now);
-                long numerator = 614400L * dr;
-                if (numerator > 2500L * dt) return rpmX10(now);
-                rpm = (int)((numerator + dt/2) / dt);
-            }
+            int previousTime = time;
+            int previousRevs = revs;
+            // Even rejected samples anchor the next delta, but do not reset the stop timer.
             revs = count;
             time = ticks;
+            if (previousTime < 0) return 0;
+            int dt = (ticks - previousTime) & 0xffff;
+            int dr = (count - previousRevs) & 0xffff;
+            if (dt == 0 || dr == 0) return rpmX10(now);
+            long numerator = 614400L * dr;
+            if (numerator > 2500L * dt) return rpmX10(now);
+            rpm = (int)(numerator / dt);
             last = now;
             return rpm;
         }
