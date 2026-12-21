@@ -15,6 +15,7 @@ bytemuck.workspace = true
 cosmic-text.workspace = true
 glam.workspace = true
 keel-core = { path = "../keel-core" }
+keel-db = { path = "../keel-db" }
 png.workspace = true
 pollster.workspace = true
 raw-window-handle.workspace = true

@@ -225,6 +225,13 @@ impl KeelDb {
     pub fn upsert_prize_tier(&mut self, tier: &PrizeTier) -> Result<()> {
         require_text(&tier.event_id, "event id")?;
         require_text(&tier.id, "tier id")?;
+        let cap = keel_core::brain::MAX_PRIZE_COUNT;
+        if tier.start_stock > cap || tier.day_limit > cap {
+            return Err(DbError::Invalid(format!(
+                "start_stock and day_limit must be at most {cap} (got {} and {})",
+                tier.start_stock, tier.day_limit
+            )));
+        }
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;

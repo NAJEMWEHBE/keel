@@ -1,6 +1,7 @@
 package dev.keel.android;
 
 import android.app.Activity;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.os.*;
 import android.view.*;
@@ -10,8 +11,14 @@ import java.util.Set;
 
 public final class KeelActivity extends Activity implements SurfaceHolder.Callback,
         Choreographer.FrameCallback, BleCadenceClient.Listener {
-    private long handle;
-    private boolean resumed, attached;
+    /** Set on the UI thread once the background init hands it over; read by BLE callbacks. */
+    private volatile long handle;
+    private boolean resumed, attached, modelsReady;
+    /** Written on the UI thread; the init thread reads it to skip work after onDestroy. */
+    private volatile boolean destroyed;
+    private File modelsDir;
+    private SurfaceHolder pendingHolder;
+    private int pendingWidth, pendingHeight;
     private String skin;
     private BleCadenceClient ble;
     private volatile RattleOracle oracle;
@@ -34,6 +41,8 @@ public final class KeelActivity extends Activity implements SurfaceHolder.Callba
         super.onCreate(saved);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         skin = asset("skin.json", "{}");
+        modelsDir = new File(getFilesDir(), "models");
+        startModelExtraction();
         ble = new BleCadenceClient(this, this);
         SurfaceView view = new SurfaceView(this);
         view.getHolder().addCallback(this);
@@ -81,19 +90,85 @@ public final class KeelActivity extends Activity implements SurfaceHolder.Callba
 
     private static long now() { return SystemClock.elapsedRealtime(); }
 
+    /** Stamp that changes with every APK install or update. */
+    private String apkStamp() {
+        try {
+            PackageInfo info = getPackageManager().getPackageInfo(getPackageName(), 0);
+            return "apk-" + info.lastUpdateTime;
+        } catch (PackageManager.NameNotFoundException e) {
+            return "apk-unknown";
+        }
+    }
+
+    /**
+     * Off the UI thread: copies assets/models/*.glb into filesDir/models, then
+     * creates the native app (SQLite + zone GLB loading). The handle is handed
+     * to the UI thread, which only attaches the surface. The size is a first
+     * guess; nativeSetSurface sets the real one on attach.
+     */
+    private void startModelExtraction() {
+        final String stamp = apkStamp();
+        final ModelAssetExtractor.AssetSource source = new ModelAssetExtractor.AssetSource() {
+            @Override public String[] list(String dir) throws IOException { return getAssets().list(dir); }
+            @Override public InputStream open(String path) throws IOException { return getAssets().open(path); }
+        };
+        android.util.DisplayMetrics metrics = getResources().getDisplayMetrics();
+        final int initW = metrics.widthPixels > 0 ? metrics.widthPixels : 2160;
+        final int initH = metrics.heightPixels > 0 ? metrics.heightPixels : 3840;
+        final String skinJson = skin;
+        final String filesPath = getFilesDir().getAbsolutePath();
+        final String modelsPath = modelsDir.getAbsolutePath();
+        new Thread(() -> {
+            try {
+                ModelAssetExtractor.Result r = ModelAssetExtractor.extract(source, "models", modelsDir, stamp);
+                if (r.listFailed || !r.failed.isEmpty()) {
+                    android.util.Log.w("keel", "model extraction incomplete (list failed: " + r.listFailed
+                            + ", failed: " + r.failed + "); using what is on disk");
+                }
+            } catch (IOException e) {
+                android.util.Log.w("keel", "model extraction failed; using what is on disk", e);
+            }
+            if (destroyed) return;
+            final long createdHandle = KeelNative.nativeCreateWithStorage(initW, initH, skinJson,
+                    filesPath, modelsPath);
+            runOnUiThread(() -> {
+                if (destroyed) {
+                    if (createdHandle != 0) KeelNative.nativeDestroy(createdHandle);
+                    return;
+                }
+                handle = createdHandle;
+                modelsReady = true;
+                attachSurface();
+            });
+        }, "model-extract").start();
+    }
+
     @Override public void surfaceCreated(SurfaceHolder holder) {}
 
     @Override public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
         if (width <= 0 || height <= 0) return;
-        if (handle == 0) handle = KeelNative.nativeCreate(width, height, skin);
-        if (handle == 0) return;
+        pendingHolder = holder;
+        pendingWidth = width;
+        pendingHeight = height;
+        attachSurface();
+    }
+
+    /** UI thread only. Binds the waiting surface; no disk, GLB or SQLite work here. */
+    private void attachSurface() {
+        if (pendingHolder == null || !modelsReady || handle == 0) return;
         if (attached) KeelNative.nativeClearSurface(handle);
-        KeelNative.nativeSetSurface(handle, holder.getSurface(), width, height);
+        KeelNative.nativeSetSurface(handle, pendingHolder.getSurface(), pendingWidth, pendingHeight);
         attached = true;
         if (resumed) ble.start();
     }
 
+    /** Staff export; returns the summary JSON path or null. */
+    public String exportReports() {
+        return handle == 0 ? null : KeelNative.nativeExportReports(handle);
+    }
+
     @Override public void surfaceDestroyed(SurfaceHolder holder) {
+        pendingHolder = null;
         if (attached) KeelNative.nativeClearSurface(handle);
         attached = false;
     }
@@ -114,6 +189,8 @@ public final class KeelActivity extends Activity implements SurfaceHolder.Callba
     }
 
     @Override protected void onDestroy() {
+        destroyed = true;
+        pendingHolder = null;
         ble.stop();
         if (attached) KeelNative.nativeClearSurface(handle);
         attached = false;

@@ -422,25 +422,55 @@ impl MeshData {
         m
     }
 
+    /// Boost wake: thin translucent concentric turbine halo rings behind both
+    /// rear ducts, alternating warm amber and the skin's cyan glow.
+    ///
+    /// Every ring is a flat annulus at one `z` (no solid cones or wedges).
+    /// `uv.x` runs 0 at the inner edge to 1 at the outer edge so the glow
+    /// shader can feather both edges; `uv.y` is the ring's fade (1 at the
+    /// duct, lower further back). Draw it with additive blending.
     pub fn build_turbo_plume(glow_color: [f32; 3]) -> Self {
         let mut m = Self::empty();
-        // Sleek concentric turbine core plasma rings tucked neatly inside both rear ducts
-        let segs = 16usize;
+        let amber = [1.0f32, 0.56, 0.18];
+        let cyan = [
+            glow_color[0] * 0.5 + 0.12,
+            glow_color[1] * 0.5 + 0.42,
+            glow_color[2] * 0.5 + 0.50,
+        ];
+        // (z, inner radius, ring width, fade)
+        const RINGS: [(f32, f32, f32, f32); 5] = [
+            (-1.96, 0.19, 0.075, 1.00),
+            (-2.12, 0.20, 0.07, 0.80),
+            (-2.30, 0.21, 0.065, 0.62),
+            (-2.50, 0.22, 0.06, 0.45),
+            (-2.72, 0.23, 0.055, 0.30),
+        ];
+        let segs = 28usize;
+        let cy = -0.10f32;
         for duct_x in [-1.05f32, 1.05f32] {
-            let cy = -0.10f32;
-            let z_front = -1.92f32;
-            let z_back = -2.42f32;
-            let r_front = 0.28f32;
-            let r_back = 0.14f32;
-            for s in 0..segs {
-                let a0 = (s as f32 / segs as f32) * std::f32::consts::TAU;
-                let a1 = ((s + 1) as f32 / segs as f32) * std::f32::consts::TAU;
-                let p00 = Vec3::new(duct_x + a0.cos() * r_front, cy + a0.sin() * r_front, z_front);
-                let p10 = Vec3::new(duct_x + a1.cos() * r_front, cy + a1.sin() * r_front, z_front);
-                let p11 = Vec3::new(duct_x + a1.cos() * r_back, cy + a1.sin() * r_back, z_back);
-                let p01 = Vec3::new(duct_x + a0.cos() * r_back, cy + a0.sin() * r_back, z_back);
-                m.push_tri(p00, p10, p11, glow_color, 1.0);
-                m.push_tri(p00, p11, p01, glow_color, 1.0);
+            for (ring, &(z, r_in, width, fade)) in RINGS.iter().enumerate() {
+                let color = if ring % 2 == 0 { amber } else { cyan };
+                let r_out = r_in + width;
+                let base = m.vertices.len() as u32;
+                for s in 0..=segs {
+                    let a = (s as f32 / segs as f32) * std::f32::consts::TAU;
+                    let (sin_a, cos_a) = a.sin_cos();
+                    for (r, u) in [(r_in, 0.0f32), (r_out, 1.0f32)] {
+                        m.vertices.push(Vertex {
+                            position: [duct_x + cos_a * r, cy + sin_a * r, z],
+                            normal: [0.0, 0.0, -1.0],
+                            tangent: [1.0, 0.0, 0.0, 1.0],
+                            uv: [u, fade],
+                            color,
+                            emissive: 0.55,
+                        });
+                    }
+                }
+                for s in 0..segs as u32 {
+                    let i0 = base + s * 2;
+                    let (o0, i1, o1) = (i0 + 1, i0 + 2, i0 + 3);
+                    m.indices.extend_from_slice(&[i0, o0, o1, i0, o1, i1]);
+                }
             }
         }
         m
@@ -578,6 +608,38 @@ mod tests {
         );
         std::fs::write(&gltf_path, json).unwrap();
         gltf_path
+    }
+
+    #[test]
+    fn turbo_plume_is_flat_concentric_amber_cyan_halo_rings_without_yellow_cones() {
+        let glow = [0.15, 0.95, 0.85];
+        let m = MeshData::build_turbo_plume(glow);
+        assert!(!m.indices.is_empty());
+        for tri in m.indices.chunks(3) {
+            let z: Vec<f32> = tri.iter().map(|&i| m.vertices[i as usize].position[2]).collect();
+            assert!(
+                (z[0] - z[1]).abs() < 1e-6 && (z[1] - z[2]).abs() < 1e-6,
+                "every plume triangle lies flat in one ring plane (no cones)"
+            );
+        }
+        let mut ring_z: Vec<i32> = m.vertices.iter().map(|v| (v.position[2] * 1000.0) as i32).collect();
+        ring_z.sort();
+        ring_z.dedup();
+        assert!(ring_z.len() >= 4, "several concentric rings per duct, got {}", ring_z.len());
+        for v in &m.vertices {
+            let [r, g, b] = v.color;
+            assert!(!(r > 0.9 && g > 0.8 && b < 0.35), "no harsh solid yellow: {:?}", v.color);
+            assert!(v.emissive < 1.0, "translucent halo, not a solid emissive cone");
+            assert!(v.uv[0] == 0.0 || v.uv[0] == 1.0, "uv.x marks inner/outer ring edge");
+            let dx = v.position[0].abs() - 1.05;
+            let dy = v.position[1] + 0.10;
+            let r = (dx * dx + dy * dy).sqrt();
+            assert!(r >= 0.18, "rings leave the duct core open");
+            assert!(r <= 0.32, "halo rings hug the duct instead of flaring past it");
+        }
+        let amber = m.vertices.iter().any(|v| v.color[0] > v.color[2] + 0.5);
+        let cyan = m.vertices.iter().any(|v| v.color[2] > v.color[0] + 0.3);
+        assert!(amber && cyan, "rings alternate amber and cyan");
     }
 
     #[test]

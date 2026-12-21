@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/keel-core",
+    "crates/keel-db",
     "crates/keel-render",
     "crates/keel-android",
     "examples/demo-rider",

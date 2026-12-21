@@ -4,6 +4,7 @@ struct CameraUniform {
     fog_color: vec4<f32>,        // rgb = deep fog, w = caustic_strength
     sky_fog_color: vec4<f32>,    // rgb = upper water scatter, w = fog_density
     light_dir_boost: vec4<f32>,  // xyz = sun dir, w = boost_factor (0..1)
+    zone_fx: vec4<f32>,          // rgb = zone depth glow, w = overhead shaft strength
 };
 
 struct MaterialUniform {
@@ -108,10 +109,11 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let spec_pow = pow(ndh, shininess) * mix(0.22, 1.65, metallic);
     let spec_tint = mix(vec3<f32>(0.52, 0.80, 0.96), albedo * 1.15, metallic);
 
-    // Deep cathedral blue-black underwater lighting: strong shadow contrast + crisp overhead skylight
-    let sky_hemi = mix(vec3<f32>(0.006, 0.022, 0.052), vec3<f32>(0.055, 0.165, 0.255), n.y * 0.5 + 0.5);
+    // Deep cathedral blue shadows: darker cobalt floor of the hemisphere, crisp overhead skylight
+    let hemi_t = n.y * 0.5 + 0.5;
+    let sky_hemi = mix(vec3<f32>(0.003, 0.014, 0.042), vec3<f32>(0.050, 0.160, 0.262), hemi_t * hemi_t);
     let sun_color = vec3<f32>(0.24, 0.62, 0.86) * 0.92;
-    let diffuse = albedo * (1.0 - metallic * 0.68) * (sky_hemi + sun_color * pow(ndl, 1.2));
+    let diffuse = albedo * (1.0 - metallic * 0.68) * (sky_hemi + sun_color * pow(ndl, 1.35));
     let specular = spec_tint * spec_pow * (0.35 + 0.65 * ndl);
 
     // Hard silver-blue Fresnel rim separating dark sculpted titanium from deep water
@@ -127,6 +129,11 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let caustic_fade = exp(-dist * 0.024) * cam.fog_color.w;
     let caustics = vec3<f32>(0.22, 0.66, 0.86) * ((c1 * 0.60 + c2 * 0.40) * up_mask * caustic_fade * 0.55);
 
+    // Strong overhead volumetric light shafts falling on upward faces in soft drifting bands
+    let shaft_bands = pow(0.5 + 0.5 * sin(in.world_pos.x * 0.21 + in.world_pos.z * 0.047 + sin(t * 0.27) * 1.6), 6.0);
+    let shaft_mask = pow(max(n.y, 0.0), 3.0) * exp(-dist * 0.018);
+    let shafts = vec3<f32>(0.30, 0.64, 0.88) * (shaft_bands * shaft_mask * cam.zone_fx.w * 0.42);
+
     // Rich glowing amber & cyan emissive accents popping against dark cathedral stone
     var emissive_rgb = albedo * (in.emissive * 1.6);
     if mat.roughness_and_flags.z > 0.5 {
@@ -134,11 +141,13 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         emissive_rgb = emissive_rgb + em_sample * mat.emissive_and_metal.rgb * 2.55;
     }
 
-    let lit = diffuse + specular + rim + caustics + emissive_rgb;
+    let lit = diffuse + specular + rim + caustics + shafts + emissive_rgb;
 
     // Deep cathedral volumetric depth fog (moody navy-teal, never milky)
     let view_y = clamp(-view_dir.y * 0.5 + 0.5, 0.0, 1.0);
-    let water_fog = mix(cam.fog_color.rgb, cam.sky_fog_color.rgb, pow(view_y, 1.5));
+    // Warm amber depth glow rising from below in the deepest zone
+    let depth_glow = cam.zone_fx.rgb * pow(1.0 - view_y, 3.0) * 0.24;
+    let water_fog = mix(cam.fog_color.rgb, cam.sky_fog_color.rgb, pow(view_y, 1.5)) + depth_glow;
     let density = cam.sky_fog_color.w;
     let fog_factor = clamp(1.0 - exp(-dist * density), 0.0, 0.96);
     let final_rgb = mix(lit, water_fog, fog_factor);
@@ -147,4 +156,19 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let a = final_rgb * (final_rgb * 2.51 + vec3<f32>(0.03));
     let b = final_rgb * (final_rgb * 2.43 + vec3<f32>(0.59)) + vec3<f32>(0.14);
     return vec4<f32>(clamp(a / b, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+}
+
+// Boost turbine halo rings: thin translucent concentric rings, feathered on both
+// edges (uv.x 0 inner .. 1 outer), faded per ring (uv.y), drawn additively.
+@fragment
+fn fs_glow(in: VertexOut) -> @location(0) vec4<f32> {
+    let edge = sin(clamp(in.uv.x, 0.0, 1.0) * 3.14159265);
+    let feather = edge * edge;
+    let view_vec = cam.camera_pos.xyz - in.world_pos;
+    let dist_fade = exp(-length(view_vec) * 0.02);
+    let pulse = 0.82 + 0.18 * sin(cam.camera_pos.w * 9.0 + in.world_pos.z * 6.0);
+    let boost = clamp(cam.light_dir_boost.w, 0.0, 1.0);
+    let alpha = feather * clamp(in.uv.y, 0.0, 1.0) * dist_fade * pulse * boost * in.emissive;
+    let rgb = in.color * mat.base_color.rgb * mat.emissive_and_metal.rgb * alpha;
+    return vec4<f32>(rgb, alpha * 0.5);
 }

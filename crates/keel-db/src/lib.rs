@@ -186,6 +186,18 @@ pub struct OutboxRow {
     pub synced_at_ms: Option<u64>,
 }
 
+/// Ride totals of one event, used to restore the ride engine on boot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventStats {
+    pub completed_rides: u64,
+    pub abandoned_rides: u64,
+    /// Fastest completed ride, `0` when none finished yet.
+    pub best_time_ms: u64,
+    /// One past the highest player id of a completed ride (`1` when none):
+    /// the engine only moves to the next player when a ride finishes.
+    pub next_player_id: u64,
+}
+
 /// The connection settings as SQLite reports them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PragmaSnapshot {
@@ -421,6 +433,30 @@ impl KeelDb {
     /// Every ride of an event, in recording order.
     pub fn rides_for_event(&self, event_id: &str) -> Result<Vec<RideRow>> {
         rides_for_event_in(&self.conn, event_id)
+    }
+
+    /// Completed/abandoned counts, best time and next player id of an event.
+    pub fn event_stats(&self, event_id: &str) -> Result<EventStats> {
+        if get_event_in(&self.conn, event_id)?.is_none() {
+            return Err(DbError::NotFound(format!("event {event_id:?}")));
+        }
+        let (completed, abandoned, best, max_player): (u64, u64, Option<u64>, Option<u64>) =
+            self.conn.query_row(
+                "SELECT
+                     COALESCE(SUM(outcome = 'completed'), 0),
+                     COALESCE(SUM(outcome = 'abandoned'), 0),
+                     MIN(CASE WHEN outcome = 'completed' THEN duration_ms END),
+                     MAX(CASE WHEN outcome = 'completed' THEN player_id END)
+                 FROM rides WHERE event_id = ?1",
+                params![event_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?;
+        Ok(EventStats {
+            completed_rides: completed,
+            abandoned_rides: abandoned,
+            best_time_ms: best.unwrap_or(0),
+            next_player_id: max_player.map_or(1, |p| p.saturating_add(1)),
+        })
     }
 
     /// The fastest `limit` completed rides of an event.

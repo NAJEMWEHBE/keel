@@ -1,6 +1,7 @@
 pub mod brain;
 pub mod csc;
 pub mod mesh;
+pub mod oracle;
 pub mod skin;
 pub mod spline;
 pub mod world;
@@ -8,6 +9,7 @@ pub mod world;
 pub use brain::{LeaderboardEntry, PrizeSlot, RideEngine, RideState, SensorState};
 pub use csc::{CadenceTracker, CscFeature, CscMeasurement};
 pub use mesh::{MeshData, PbrMaterialData, PbrPrimitiveMesh, TextureData, Vertex};
+pub use oracle::OracleContext;
 pub use skin::{Language, PrizeTierConfig, SkinPack, ZoneCopy};
 pub use spline::{SplineFrame, SplineTrack};
-pub use world::{RotorMeshRef, SceneInstance, WorldScene};
+pub use world::{RotorMeshRef, SceneInstance, WorldScene, ZoneSlot, ZoneTint, DIVE_ZONE_GLBS};

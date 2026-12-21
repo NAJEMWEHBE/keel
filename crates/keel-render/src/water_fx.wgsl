@@ -4,6 +4,7 @@ struct CameraUniform {
     fog_color: vec4<f32>,
     sky_fog_color: vec4<f32>,
     light_dir_boost: vec4<f32>,
+    zone_fx: vec4<f32>,          // rgb = zone depth glow, w = overhead shaft strength
 };
 
 @group(0) @binding(0)
@@ -42,6 +43,9 @@ fn fs_main(in: FxOut) -> @location(0) vec4<f32> {
     let horiz = sin(clamp(in.uv.x, 0.0, 1.0) * 3.14159265);
     let vert = pow(1.0 - clamp(in.uv.y, 0.0, 1.0), 1.35);
     let dist_fade = exp(-in.dist * 0.011);
-    let alpha = horiz * horiz * vert * dist_fade * in.color.a;
-    return vec4<f32>(in.color.rgb * alpha, alpha);
+    // Stronger overhead shafts in open zones, thinner in the deep; tinted by the zone's upper water
+    let zone_strength = 0.55 + 0.9 * clamp(cam.zone_fx.w, 0.0, 1.2);
+    let alpha = horiz * horiz * vert * dist_fade * in.color.a * zone_strength;
+    let tint = mix(in.color.rgb, min(cam.sky_fog_color.rgb * 2.2, vec3<f32>(1.0)), 0.35);
+    return vec4<f32>(tint * alpha, alpha);
 }

@@ -47,6 +47,19 @@ impl SplineTrack {
         Self::new(pts)
     }
 
+    /// A straight dive corridor along `+z` from `z = 0` to `z = length`, on the
+    /// `x = 0, y = 0` axis the sculpted zone `.glb` files are centred on.
+    /// The control points are evenly spaced and collinear, so between the
+    /// end segments `t` maps linearly to `z`; with `segments` a multiple of
+    /// 5 every zone boundary (`t = 0.2, 0.4, ...`) lands exactly on a knot.
+    pub fn straight_corridor(length: f32, segments: usize) -> Self {
+        let segments = segments.max(3);
+        let pts = (0..=segments)
+            .map(|i| Vec3::new(0.0, 0.0, length * i as f32 / segments as f32))
+            .collect();
+        Self::new(pts)
+    }
+
     pub fn sample_position(&self, t: f32) -> Vec3 {
         let clamped = t.clamp(0.0, 1.0);
         let n = self.points.len() - 1;

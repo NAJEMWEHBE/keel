@@ -8,6 +8,8 @@ fn main() -> Result<(), String> {
     let mut autopedal_rpm_x10 = 0u64;
     let mut shot_out: Option<PathBuf> = None;
     let mut skin_path: Option<PathBuf> = None;
+    let mut models_dir: Option<PathBuf> = None;
+    let mut data_dir: Option<PathBuf> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -25,6 +27,14 @@ fn main() -> Result<(), String> {
                 skin_path = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
+            "--models" if i + 1 < args.len() => {
+                models_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--data-dir" if i + 1 < args.len() => {
+                data_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
             _ => i += 1,
         }
     }
@@ -39,7 +49,7 @@ fn main() -> Result<(), String> {
     };
 
     if let Some(out) = shot_out {
-        let mut session = KeelSession::new(skin);
+        let mut session = KeelSession::with_assets(skin, models_dir.as_deref());
         session.autopedal_rpm_x10 = autopedal_rpm_x10.max(900);
         session.engine.start(true);
         session.engine.begin_ride();
@@ -57,6 +67,7 @@ fn main() -> Result<(), String> {
         height: 960,
         autopedal_rpm_x10,
         skin,
-        models_dir: None,
+        models_dir,
+        data_dir,
     })
 }
