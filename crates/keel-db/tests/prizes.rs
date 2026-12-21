@@ -310,6 +310,14 @@ fn journal_mirrors_keel_core_prize_slot_over_a_long_random_run() {
     let mut model = PrizeSlot::new(7, true, 3);
     let mut seed: u64 = 0x5eed_cafe;
     let mut day = 0u64;
+    // Valid, strictly increasing YYYY-MM-DD keys (28 days a month keeps it simple).
+    let day_key_of = |d: u64| {
+        assert!(
+            d < 12 * 28,
+            "the run needs more prize days than the key helper covers"
+        );
+        format!("2027-{:02}-{:02}", 1 + d / 28, 1 + d % 28)
+    };
     for step in 0..600u64 {
         seed = seed
             .wrapping_mul(6_364_136_223_846_793_005)
@@ -318,7 +326,7 @@ fn journal_mirrors_keel_core_prize_slot_over_a_long_random_run() {
         let now = T0 + step;
         if roll < 80 {
             let id = completed(&mut db, "evt", step + 1, 60_000);
-            let day_key = format!("day-{day}");
+            let day_key = day_key_of(day);
             assert_eq!(
                 db.record_prize_award("evt", "gold", id, &day_key, now)
                     .unwrap(),
@@ -328,12 +336,12 @@ fn journal_mirrors_keel_core_prize_slot_over_a_long_random_run() {
         } else if roll < 92 {
             day += 1;
             assert!(
-                db.record_day_rollover("evt", "gold", &format!("day-{day}"), now)
+                db.record_day_rollover("evt", "gold", &day_key_of(day), now)
                     .unwrap()
             );
             model.day_rollover();
         } else {
-            db.record_restock("evt", "gold", &format!("day-{day}"), now)
+            db.record_restock("evt", "gold", &day_key_of(day), now)
                 .unwrap();
             model.refill_stock();
         }
@@ -348,4 +356,159 @@ fn journal_mirrors_keel_core_prize_slot_over_a_long_random_run() {
             "step {step}"
         );
     }
+}
+
+#[test]
+fn backward_clock_jump_never_resets_the_daily_cap() {
+    // A kiosk clock that jumps back a day must not reopen a cap that is full.
+    let mut db = db_with_event("evt");
+    db.upsert_prize_tier(&tier("evt", "silver", 10, true, 1))
+        .unwrap();
+    let r1 = completed(&mut db, "evt", 1, 60_000);
+    let r2 = completed(&mut db, "evt", 2, 60_000);
+    let r3 = completed(&mut db, "evt", 3, 60_000);
+    assert!(db.record_day_rollover("evt", "silver", DAY2, T0).unwrap());
+    assert!(
+        db.record_prize_award("evt", "silver", r1, DAY2, T0 + 1)
+            .unwrap()
+    );
+    // DAY1 was never seen, but it is earlier than DAY2: no reset.
+    assert!(
+        !db.record_day_rollover("evt", "silver", DAY1, T0 + 2)
+            .unwrap(),
+        "an earlier day key must be a no-op"
+    );
+    let slot = db.replay_prize_slot("evt", "silver").unwrap();
+    assert_eq!((slot.stock, slot.won_today), (9, 1));
+    assert!(
+        !db.record_prize_award("evt", "silver", r2, DAY2, T0 + 3)
+            .unwrap(),
+        "cap of 1 still holds after the clock jumped back"
+    );
+    assert_eq!(db.prize_journal("evt", "silver").unwrap().len(), 2);
+
+    // The same holds when today's count came only from awards, no rollover.
+    db.upsert_prize_tier(&tier("evt", "bronze", 10, true, 1))
+        .unwrap();
+    assert!(
+        db.record_prize_award("evt", "bronze", r3, DAY2, T0 + 4)
+            .unwrap()
+    );
+    assert!(
+        !db.record_day_rollover("evt", "bronze", DAY1, T0 + 5)
+            .unwrap()
+    );
+    assert_eq!(db.replay_prize_slot("evt", "bronze").unwrap().won_today, 1);
+
+    // Moving forward again still works.
+    assert!(
+        db.record_day_rollover("evt", "silver", "2026-12-23", T0 + 6)
+            .unwrap()
+    );
+    assert!(
+        db.record_prize_award("evt", "silver", r2, "2026-12-23", T0 + 7)
+            .unwrap()
+    );
+}
+
+#[test]
+fn malformed_day_keys_are_rejected_without_writing() {
+    let mut db = db_with_event("evt");
+    db.upsert_prize_tier(&tier("evt", "gold", 5, true, 2))
+        .unwrap();
+    let id = completed(&mut db, "evt", 1, 60_000);
+    let bad = [
+        "",
+        "   ",
+        "day-1",
+        "2026-1-01",
+        "2026/12/21",
+        "20261221",
+        "2026-12-21 ",
+        " 2026-12-21",
+        "2026-00-10",
+        "2026-13-01",
+        "2026-12-00",
+        "2026-12-32",
+        "2026-02-29",
+        "2026-04-31",
+        "\u{0662}\u{0660}\u{0662}\u{0666}-12-21",
+    ];
+    for key in bad {
+        assert!(
+            matches!(
+                db.record_day_rollover("evt", "gold", key, T0),
+                Err(DbError::Invalid(_))
+            ),
+            "rollover accepted {key:?}"
+        );
+        assert!(
+            matches!(
+                db.record_prize_award("evt", "gold", id, key, T0),
+                Err(DbError::Invalid(_))
+            ),
+            "award accepted {key:?}"
+        );
+        assert!(
+            matches!(
+                db.record_restock("evt", "gold", key, T0),
+                Err(DbError::Invalid(_))
+            ),
+            "restock accepted {key:?}"
+        );
+    }
+    assert!(db.prize_journal("evt", "gold").unwrap().is_empty());
+    // A leap day is a real date.
+    assert!(
+        db.record_day_rollover("evt", "gold", "2028-02-29", T0)
+            .unwrap()
+    );
+}
+
+#[test]
+fn journal_schema_rejects_inconsistent_rows_from_raw_writers() {
+    let dir = TempDir::new("journal-checks");
+    let ride_id;
+    {
+        let mut db = KeelDb::open(&dir.db_path()).unwrap();
+        db.start_new_event("evt", "E", "default-abyss", 1_200_000, T0)
+            .unwrap();
+        db.upsert_prize_tier(&tier("evt", "gold", 5, true, 2))
+            .unwrap();
+        ride_id = completed(&mut db, "evt", 1, 60_000);
+    }
+    let raw = rusqlite::Connection::open(dir.db_path()).unwrap();
+    raw.pragma_update(None, "foreign_keys", "ON").unwrap();
+    let insert = |ride: Option<i64>, action: &str, stock_after: i64, won_after: i64| {
+        raw.execute(
+            "INSERT INTO prize_journal(event_id, tier_id, ride_id, action, delta_stock,
+                 stock_after, won_today_after, day_key, created_at_ms)
+             VALUES ('evt', 'gold', ?1, ?2, 0, ?3, ?4, '2026-12-21', 0)",
+            rusqlite::params![ride, action, stock_after, won_after],
+        )
+    };
+    let err = insert(Some(9_999), "award", 4, 1).unwrap_err();
+    assert!(err.to_string().contains("FOREIGN KEY"), "bogus ride: {err}");
+    let err = insert(Some(ride_id), "rollover", 5, 0).unwrap_err();
+    assert!(
+        err.to_string().contains("CHECK"),
+        "rollover with ride: {err}"
+    );
+    let err = insert(Some(ride_id), "restock", 5, 0).unwrap_err();
+    assert!(
+        err.to_string().contains("CHECK"),
+        "restock with ride: {err}"
+    );
+    let err = insert(None, "award", 4, 1).unwrap_err();
+    assert!(
+        err.to_string().contains("CHECK"),
+        "award without ride: {err}"
+    );
+    let err = insert(None, "rollover", -1, 0).unwrap_err();
+    assert!(err.to_string().contains("CHECK"), "negative stock: {err}");
+    let err = insert(None, "rollover", 5, -1).unwrap_err();
+    assert!(err.to_string().contains("CHECK"), "negative wins: {err}");
+    // Consistent rows still go in.
+    insert(None, "rollover", 5, 0).unwrap();
+    insert(Some(ride_id), "award", 4, 1).unwrap();
 }

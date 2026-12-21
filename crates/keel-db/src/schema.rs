@@ -61,14 +61,17 @@ CREATE TABLE IF NOT EXISTS prize_journal (
     seq             INTEGER PRIMARY KEY AUTOINCREMENT,
     event_id        TEXT NOT NULL,
     tier_id         TEXT NOT NULL,
-    ride_id         INTEGER UNIQUE,
+    ride_id         INTEGER UNIQUE REFERENCES rides(id),
     action          TEXT NOT NULL CHECK (action IN ('award', 'rollover', 'restock')),
     delta_stock     INTEGER NOT NULL,
     stock_after     INTEGER NOT NULL,
     won_today_after INTEGER NOT NULL,
     day_key         TEXT NOT NULL,
     created_at_ms   INTEGER NOT NULL,
-    FOREIGN KEY (event_id, tier_id) REFERENCES prize_tiers(event_id, id)
+    FOREIGN KEY (event_id, tier_id) REFERENCES prize_tiers(event_id, id),
+    CHECK ((action = 'award' AND ride_id IS NOT NULL)
+        OR (action != 'award' AND ride_id IS NULL)),
+    CHECK (stock_after >= 0 AND won_today_after >= 0)
 );
 CREATE INDEX IF NOT EXISTS idx_prize_journal_tier
     ON prize_journal(event_id, tier_id, seq);

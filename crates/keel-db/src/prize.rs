@@ -172,6 +172,45 @@ fn append(
     Ok(())
 }
 
+/// Checks that `day_key` is a real calendar date written `YYYY-MM-DD`
+/// (ASCII digits, zero-padded). That fixed form makes text order equal date
+/// order, which [`KeelDb::record_day_rollover`] relies on.
+fn require_day_key(day_key: &str) -> Result<()> {
+    let invalid = || {
+        DbError::Invalid(format!(
+            "day key {day_key:?} must be a calendar date written YYYY-MM-DD"
+        ))
+    };
+    let b = day_key.as_bytes();
+    let shape_ok = b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b.iter()
+            .enumerate()
+            .all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit());
+    if !shape_ok {
+        return Err(invalid());
+    }
+    let num = |range: std::ops::Range<usize>| {
+        b[range]
+            .iter()
+            .fold(0u32, |acc, c| acc * 10 + u32::from(c - b'0'))
+    };
+    let (year, month, day) = (num(0..4), num(5..7), num(8..10));
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return Err(invalid()),
+    };
+    if day == 0 || day > days_in_month {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 fn stock_delta(before: u64, after: u64) -> Result<i64> {
     let to_i64 = |v: u64| {
         i64::try_from(v).map_err(|_| DbError::Invalid(format!("stock {v} is out of range")))
@@ -255,7 +294,7 @@ impl KeelDb {
         day_key: &str,
         now_ms: u64,
     ) -> Result<bool> {
-        require_text(day_key, "day key")?;
+        require_day_key(day_key)?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -330,9 +369,11 @@ impl KeelDb {
     /// Starts prize day `day_key` for a tier: clears today's wins
     /// ([`PrizeSlot::day_rollover`]) and journals it.
     ///
-    /// Returns `false` and writes nothing when the tier already has an award
-    /// or a rollover for `day_key`, so calling it on every boot can never
-    /// reset a cap that is already counting today.
+    /// `day_key` must be a `YYYY-MM-DD` date. Prize days only move forward:
+    /// this returns `false` and writes nothing when the tier already has an
+    /// award or a rollover for `day_key` or any later day. So calling it on
+    /// every boot can never reset a cap that is already counting today, and a
+    /// kiosk clock that jumps back to an earlier day cannot reopen it either.
     pub fn record_day_rollover(
         &mut self,
         event_id: &str,
@@ -340,19 +381,18 @@ impl KeelDb {
         day_key: &str,
         now_ms: u64,
     ) -> Result<bool> {
-        require_text(day_key, "day key")?;
+        require_day_key(day_key)?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (_, mut slot) = load_slot(&tx, event_id, tier_id)?;
-        let counted: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM prize_journal
-                 WHERE event_id = ?1 AND tier_id = ?2 AND day_key = ?3
-                   AND action IN ('award', 'rollover'))",
-            params![event_id, tier_id, day_key],
+        let latest_day: Option<String> = tx.query_row(
+            "SELECT MAX(day_key) FROM prize_journal
+             WHERE event_id = ?1 AND tier_id = ?2 AND action IN ('award', 'rollover')",
+            params![event_id, tier_id],
             |r| r.get(0),
         )?;
-        if counted {
+        if latest_day.is_some_and(|latest| day_key <= latest.as_str()) {
             return Ok(false);
         }
         slot.day_rollover();
@@ -380,7 +420,7 @@ impl KeelDb {
         day_key: &str,
         now_ms: u64,
     ) -> Result<PrizeSlot> {
-        require_text(day_key, "day key")?;
+        require_day_key(day_key)?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;

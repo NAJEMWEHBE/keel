@@ -190,3 +190,28 @@ fn export_of_an_empty_or_missing_event() {
     assert!(s["avg_time_ms"].is_null());
     assert!(db.export_event_reports("nope", out.path()).is_err());
 }
+
+#[test]
+fn ids_differing_only_in_case_export_to_distinct_files() {
+    // Windows and macOS disks fold case: "evt-A" and "evt-a" must not share a file.
+    let mut db = KeelDb::open_in_memory().unwrap();
+    db.start_new_event("evt-A", "Upper", "skin", 1_000, T0)
+        .unwrap();
+    db.start_new_event("evt-a", "Lower", "skin", 1_000, T0 + 1)
+        .unwrap();
+    let out = TempDir::new("export-case");
+    let upper = db.export_event_reports("evt-A", out.path()).unwrap();
+    let lower = db.export_event_reports("evt-a", out.path()).unwrap();
+    let folded = |p: &std::path::Path| p.to_string_lossy().to_ascii_lowercase();
+    assert_ne!(folded(&upper.rides_csv), folded(&lower.rides_csv));
+    assert_ne!(folded(&upper.summary_json), folded(&lower.summary_json));
+    for (paths, id) in [(&upper, "evt-A"), (&lower, "evt-a")] {
+        let s: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&paths.summary_json).unwrap()).unwrap();
+        assert_eq!(
+            s["event_id"], id,
+            "file {:?} was overwritten",
+            paths.summary_json
+        );
+    }
+}

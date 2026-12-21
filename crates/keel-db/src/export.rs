@@ -71,8 +71,8 @@ struct TierSummary {
 
 /// Characters that make a spreadsheet treat a cell as a formula, including
 /// the full-width forms some spreadsheet apps also accept.
-const FORMULA_LEADS: [char; 10] = [
-    '=', '+', '-', '@', '\t', '\r', '\u{FF1D}', '\u{FF0B}', '\u{FF0D}', '\u{FF20}',
+const FORMULA_LEADS: [char; 11] = [
+    '=', '+', '-', '@', '\t', '\r', '\n', '\u{FF1D}', '\u{FF0B}', '\u{FF0D}', '\u{FF20}',
 ];
 
 /// One RFC 4180 text field, with formula leads neutralised by a `'` prefix.
@@ -89,15 +89,17 @@ pub(crate) fn csv_text(value: &str) -> String {
     }
 }
 
-/// A file-name-safe form of an event id: `[A-Za-z0-9_-]`, at most 64
-/// characters. When anything had to change, a short hash of the original id
-/// is appended so two different ids never share a report file.
+/// A file-name-safe form of an event id: `[a-z0-9_-]`, at most 64 characters
+/// before the suffix. Letters are lowercased so case-insensitive file systems
+/// (Windows, macOS) cannot fold two ids into one file. When anything had to
+/// change, including case, a short hash of the original id is appended so two
+/// different ids never share a report file.
 pub(crate) fn safe_file_id(id: &str) -> String {
     let cleaned: String = id
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
+                c.to_ascii_lowercase()
             } else {
                 '_'
             }
@@ -296,6 +298,7 @@ mod tests {
             ("@cmd", "'@cmd"),
             ("\tlead", "'\tlead"),
             ("\rlead", "\"'\rlead\""),
+            ("\n=1+1", "\"'\n=1+1\""),
             ("\u{FF1D}1+1", "'\u{FF1D}1+1"),
             ("=A1,\"x\"", "\"'=A1,\"\"x\"\"\""),
             ("mid=dle", "mid=dle"),
@@ -308,7 +311,7 @@ mod tests {
 
     #[test]
     fn safe_file_id_is_stable_filesystem_safe_and_collision_resistant() {
-        assert_eq!(safe_file_id("evt-2026_A"), "evt-2026_A");
+        assert_eq!(safe_file_id("evt-2026_a"), "evt-2026_a");
         let a = safe_file_id("a/b");
         let b = safe_file_id("a_b");
         assert_ne!(a, b, "lossy ids get a hash suffix");
@@ -321,7 +324,33 @@ mod tests {
         );
         assert!(safe_file_id("").starts_with("event-"));
         assert!(safe_file_id("حدث").starts_with("___-"));
+        // Case-insensitive file systems (Windows, macOS) must still get two files.
+        let upper = safe_file_id("evt-A");
+        let lower = safe_file_id("evt-a");
+        assert_eq!(lower, "evt-a");
+        assert!(upper.starts_with("evt-a-"), "got {upper}");
+        assert_ne!(
+            upper.to_ascii_lowercase(),
+            lower.to_ascii_lowercase(),
+            "ids that differ only in case collide on case-insensitive disks"
+        );
+        for id in [
+            "evt-A",
+            "Evt-2026_A",
+            "a/B",
+            "",
+            "\u{062d}\u{062f}\u{062b}",
+            "MiXeD",
+        ] {
+            let safe = safe_file_id(id);
+            assert_eq!(safe, safe.to_ascii_lowercase(), "{id:?} -> {safe}");
+        }
         let long = "x".repeat(200);
         assert!(safe_file_id(&long).len() <= MAX_SAFE_ID_LEN + 9);
+        assert_ne!(
+            safe_file_id(&long),
+            "x".repeat(MAX_SAFE_ID_LEN),
+            "truncation is hashed"
+        );
     }
 }
