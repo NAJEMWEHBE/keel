@@ -71,6 +71,9 @@ try {
     if (Test-Path -LiteralPath $AssetsDir -PathType Container) {
         Copy-Item -LiteralPath $AssetsDir -Destination "$work/package/assets" -Recurse
     } elseif ($PSBoundParameters.ContainsKey('AssetsDir')) { throw 'AssetsDir missing' }
+    $fonts = "$PSScriptRoot/../../crates/keel-render/assets/fonts"
+    [IO.Directory]::CreateDirectory("$work/package/assets/keel-fonts") | Out-Null
+    Copy-Item -LiteralPath "$fonts/Cairo-Bold.ttf","$fonts/Cairo-Black.ttf","$fonts/OFL.txt" -Destination "$work/package/assets/keel-fonts"
     Get-ChildItem -LiteralPath $abi -File -Filter '*.so' |
         Copy-Item -Destination "$work/package/lib/arm64-v8a"
     Invoke-CheckedTool jar @('uf0',"$work/base.apk",'-C',"$work/package",'.')

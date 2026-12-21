@@ -142,7 +142,7 @@ mod android_surface {
                     let view = frame
                         .texture
                         .create_view(&wgpu::TextureViewDescriptor::default());
-                    self.renderer.render_to_view(&view, session);
+                    self.renderer.render_scene(&view, session);
                     frame.present();
                 }
                 Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
@@ -286,6 +286,21 @@ pub extern "system" fn Java_dev_keel_android_KeelNative_nativeCreateWithStorage(
         ),
     };
     Box::into_raw(Box::new(Mutex::new(handle))) as jlong
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_keel_android_KeelNative_nativeOverlay(
+    env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    width: jint,
+    height: jint,
+) -> jstring {
+    let mut commands = None;
+    with_handle(handle, |app| {
+        commands = Some(app.session.overlay_commands(width.max(1) as u32, height.max(1) as u32));
+    });
+    commands.and_then(|s| env.new_string(s).ok()).map_or(std::ptr::null_mut(), |s| s.into_raw())
 }
 
 /// Writes the staff reports to `<filesDir>/reports/`. Returns the summary
