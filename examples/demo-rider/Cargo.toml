@@ -1,0 +1,11 @@
+[package]
+name = "demo-rider"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Minimal open-source portrait 3D rider demo built on keel"
+
+[dependencies]
+keel-core = { path = "../../crates/keel-core" }
+keel-render = { path = "../../crates/keel-render" }
