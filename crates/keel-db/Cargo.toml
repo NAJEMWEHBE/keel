@@ -1,0 +1,19 @@
+[package]
+name = "keel-db"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/NAJEMWEHBE/keel"
+description = "Crash-safe embedded SQLite (WAL) store for keel events, rides, leaderboards, prize journals, skins and a sync outbox"
+
+# Standalone workspace root so the crate builds and tests on its own
+# (`cargo test --manifest-path crates/keel-db/Cargo.toml`). Remove this table
+# when the root workspace lists `crates/keel-db` as a member.
+[workspace]
+
+[dependencies]
+keel-core = { path = "../keel-core" }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
