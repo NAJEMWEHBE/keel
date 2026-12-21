@@ -117,7 +117,7 @@ public class ModelAssetExtractorTest {
             // An APK without assets/models is fine.
             assets.missingDir = true;
             r = ModelAssetExtractor.extract(assets, "models", new File(root, "empty"), "apk-3");
-            check(r.copied.isEmpty() && new File(root, "empty").isDirectory());
+            check(r.copied.isEmpty() && r.failed.isEmpty() && new File(root, "empty").isDirectory());
 
             // A failing asset read leaves no partial model behind.
             FakeAssets broken = new FakeAssets() {
@@ -133,13 +133,59 @@ public class ModelAssetExtractorTest {
             };
             broken.files.put("models/vault.glb", bytes(1, 1));
             File out2 = new File(root, "broken");
-            boolean threw = false;
+            r = ModelAssetExtractor.extract(broken, "models", out2, "apk-1");
+            check(r.failed.equals(Arrays.asList("vault.glb")) && r.copied.isEmpty()
+                    && !new File(out2, "vault.glb").exists() && !new File(out2, "vault.glb.tmp").exists());
+
+            // Finding 1: a failed asset listing never deletes models extracted earlier.
+            FakeAssets flaky = new FakeAssets();
+            byte[] vault = bytes(90_000, 11);
+            byte[] reef = bytes(40_000, 12);
+            flaky.files.put("models/vault.glb", vault);
+            flaky.files.put("models/reef.glb", reef);
+            File out3 = new File(root, "flaky");
+            ModelAssetExtractor.extract(flaky, "models", out3, "apk-1");
+            flaky.missingDir = true;
+            r = ModelAssetExtractor.extract(flaky, "models", out3, "apk-1");
+            check(r.listFailed && r.removed.isEmpty());
+            check(sameFile(new File(out3, "vault.glb"), vault) && sameFile(new File(out3, "reef.glb"), reef));
+            check(new File(out3, "vault.glb.stamp").isFile() && new File(out3, "reef.glb.stamp").isFile());
+
+            // Finding 2: one unreadable model does not stop the healthy ones or the cleanup.
+            byte[] good = bytes(150_000, 13);
+            FakeAssets mixed = new FakeAssets() {
+                @Override public InputStream open(String path) throws IOException {
+                    if (!path.endsWith("a_bad.glb")) return super.open(path);
+                    return new InputStream() {
+                        int n;
+                        @Override public int read() throws IOException {
+                            if (n++ > 100) throw new IOException("corrupt asset");
+                            return 3;
+                        }
+                    };
+                }
+            };
+            mixed.files.put("models/a_bad.glb", bytes(1, 1));
+            mixed.files.put("models/b_good.glb", good);
+            File out4 = new File(root, "mixed");
+            out4.mkdirs();
+            Files.write(new File(out4, "old.glb").toPath(), bytes(5, 7));
+            Files.write(new File(out4, "old.glb.stamp").toPath(), "apk-0\n5".getBytes("UTF-8"));
+            Files.write(new File(out4, "leftover.glb.tmp").toPath(), bytes(5, 8));
+            r = null;
             try {
-                ModelAssetExtractor.extract(broken, "models", out2, "apk-1");
-            } catch (IOException expected) {
-                threw = true;
+                r = ModelAssetExtractor.extract(mixed, "models", out4, "apk-1");
+            } catch (IOException e) {
+                // Old behaviour: the first bad file aborted the whole run.
             }
-            check(threw && !new File(out2, "vault.glb").exists() && !new File(out2, "vault.glb.tmp").exists());
+            check(sameFile(new File(out4, "b_good.glb"), good) && new File(out4, "b_good.glb.stamp").isFile());
+            check(!new File(out4, "a_bad.glb").exists() && !new File(out4, "a_bad.glb.stamp").exists());
+            File[] left4 = out4.listFiles();
+            check(left4 != null && Arrays.stream(left4).noneMatch(f -> f.getName().endsWith(".tmp")));
+            check(!new File(out4, "old.glb").exists() && !new File(out4, "old.glb.stamp").exists());
+            check(r != null && r.copied.equals(Arrays.asList("b_good.glb"))
+                    && r.failed.equals(Arrays.asList("a_bad.glb"))
+                    && r.removed.equals(Arrays.asList("old.glb")) && !r.listFailed);
         } finally {
             deleteTree(root);
         }

@@ -21,6 +21,10 @@ import java.util.Set;
  * goes to a temporary file, is synced, and is then renamed into place, so a
  * power cut never leaves a half-written model behind. Models this class
  * extracted earlier that are no longer in the APK are removed.
+ *
+ * <p>One unreadable asset is recorded in {@link Result#failed} and never stops
+ * the other models. When the asset folder cannot be listed, nothing on disk is
+ * removed ({@link Result#listFailed}), so a passing fault never wipes good models.
  */
 public final class ModelAssetExtractor {
     /** Read access to the APK assets (AssetManager on device, a map in tests). */
@@ -36,6 +40,10 @@ public final class ModelAssetExtractor {
         public final List<String> copied = new ArrayList<>();
         public final List<String> skipped = new ArrayList<>();
         public final List<String> removed = new ArrayList<>();
+        /** Models whose copy failed this run; any older copy on disk is kept. */
+        public final List<String> failed = new ArrayList<>();
+        /** True when the asset folder could not be listed, so no stale model was removed. */
+        public boolean listFailed;
     }
 
     private static final String STAMP = ".stamp";
@@ -56,11 +64,11 @@ public final class ModelAssetExtractor {
         if (!outDir.isDirectory() && !outDir.mkdirs()) {
             throw new IOException("cannot create " + outDir);
         }
-        String[] names;
+        String[] names = null;
         try {
             names = assets.list(assetDir);
-        } catch (IOException missing) {
-            names = null;
+        } catch (IOException e) {
+            result.listFailed = true;
         }
         Set<String> wanted = new HashSet<>();
         if (names != null) {
@@ -73,10 +81,14 @@ public final class ModelAssetExtractor {
                     result.skipped.add(name);
                     continue;
                 }
-                long length = copy(assets, assetDir + "/" + name, outDir, name);
-                writeAtomically(outDir, name + STAMP,
-                        (apkStamp + "\n" + length).getBytes(StandardCharsets.UTF_8));
-                result.copied.add(name);
+                try {
+                    long length = copy(assets, assetDir + "/" + name, outDir, name);
+                    writeAtomically(outDir, name + STAMP,
+                            (apkStamp + "\n" + length).getBytes(StandardCharsets.UTF_8));
+                    result.copied.add(name);
+                } catch (IOException e) {
+                    result.failed.add(name);
+                }
             }
         }
         File[] existing = outDir.listFiles();
@@ -85,7 +97,7 @@ public final class ModelAssetExtractor {
                 String name = f.getName();
                 if (name.endsWith(TEMP)) {
                     f.delete();
-                } else if (isModelName(name) && !wanted.contains(name)
+                } else if (!result.listFailed && isModelName(name) && !wanted.contains(name)
                         && new File(outDir, name + STAMP).isFile()) {
                     f.delete();
                     new File(outDir, name + STAMP).delete();
@@ -134,6 +146,9 @@ public final class ModelAssetExtractor {
             out.write(bytes);
             out.flush();
             out.getFD().sync();
+        } catch (IOException e) {
+            tmp.delete();
+            throw e;
         }
         moveInto(tmp, new File(dir, name));
     }

@@ -11,9 +11,11 @@ import java.util.Set;
 
 public final class KeelActivity extends Activity implements SurfaceHolder.Callback,
         Choreographer.FrameCallback, BleCadenceClient.Listener {
-    private long handle;
-    private boolean resumed, attached, destroyed;
-    private volatile boolean modelsReady;
+    /** Set on the UI thread once the background init hands it over; read by BLE callbacks. */
+    private volatile long handle;
+    private boolean resumed, attached, modelsReady;
+    /** Written on the UI thread; the init thread reads it to skip work after onDestroy. */
+    private volatile boolean destroyed;
     private File modelsDir;
     private SurfaceHolder pendingHolder;
     private int pendingWidth, pendingHeight;
@@ -98,22 +100,45 @@ public final class KeelActivity extends Activity implements SurfaceHolder.Callba
         }
     }
 
-    /** Copies assets/models/*.glb into filesDir/models off the UI thread, then attaches. */
+    /**
+     * Off the UI thread: copies assets/models/*.glb into filesDir/models, then
+     * creates the native app (SQLite + zone GLB loading). The handle is handed
+     * to the UI thread, which only attaches the surface. The size is a first
+     * guess; nativeSetSurface sets the real one on attach.
+     */
     private void startModelExtraction() {
         final String stamp = apkStamp();
         final ModelAssetExtractor.AssetSource source = new ModelAssetExtractor.AssetSource() {
             @Override public String[] list(String dir) throws IOException { return getAssets().list(dir); }
             @Override public InputStream open(String path) throws IOException { return getAssets().open(path); }
         };
+        android.util.DisplayMetrics metrics = getResources().getDisplayMetrics();
+        final int initW = metrics.widthPixels > 0 ? metrics.widthPixels : 2160;
+        final int initH = metrics.heightPixels > 0 ? metrics.heightPixels : 3840;
+        final String skinJson = skin;
+        final String filesPath = getFilesDir().getAbsolutePath();
+        final String modelsPath = modelsDir.getAbsolutePath();
         new Thread(() -> {
             try {
-                ModelAssetExtractor.extract(source, "models", modelsDir, stamp);
+                ModelAssetExtractor.Result r = ModelAssetExtractor.extract(source, "models", modelsDir, stamp);
+                if (r.listFailed || !r.failed.isEmpty()) {
+                    android.util.Log.w("keel", "model extraction incomplete (list failed: " + r.listFailed
+                            + ", failed: " + r.failed + "); using what is on disk");
+                }
             } catch (IOException e) {
                 android.util.Log.w("keel", "model extraction failed; using what is on disk", e);
             }
+            if (destroyed) return;
+            final long createdHandle = KeelNative.nativeCreateWithStorage(initW, initH, skinJson,
+                    filesPath, modelsPath);
             runOnUiThread(() -> {
+                if (destroyed) {
+                    if (createdHandle != 0) KeelNative.nativeDestroy(createdHandle);
+                    return;
+                }
+                handle = createdHandle;
                 modelsReady = true;
-                if (!destroyed) attachSurface();
+                attachSurface();
             });
         }, "model-extract").start();
     }
@@ -128,13 +153,9 @@ public final class KeelActivity extends Activity implements SurfaceHolder.Callba
         attachSurface();
     }
 
+    /** UI thread only. Binds the waiting surface; no disk, GLB or SQLite work here. */
     private void attachSurface() {
-        if (pendingHolder == null || !modelsReady) return;
-        if (handle == 0) {
-            handle = KeelNative.nativeCreateWithStorage(pendingWidth, pendingHeight, skin,
-                    getFilesDir().getAbsolutePath(), modelsDir.getAbsolutePath());
-        }
-        if (handle == 0) return;
+        if (pendingHolder == null || !modelsReady || handle == 0) return;
         if (attached) KeelNative.nativeClearSurface(handle);
         KeelNative.nativeSetSurface(handle, pendingHolder.getSurface(), pendingWidth, pendingHeight);
         attached = true;
