@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Cross-platform wgpu 3D renderer, bioluminescent shaders, portrait HUD, and desktop runner for keel"
+description = "Cross-platform wgpu 3D PBR ocean renderer, caustics, volumetric shafts, and Cairo RTL text HUD for keel"
 
 [features]
 default = ["desktop"]
@@ -12,6 +12,7 @@ desktop = ["dep:winit"]
 
 [dependencies]
 bytemuck.workspace = true
+cosmic-text.workspace = true
 glam.workspace = true
 keel-core = { path = "../keel-core" }
 png.workspace = true

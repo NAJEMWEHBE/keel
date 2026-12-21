@@ -57,5 +57,6 @@ fn main() -> Result<(), String> {
         height: 960,
         autopedal_rpm_x10,
         skin,
+        models_dir: None,
     })
 }
