@@ -28,6 +28,8 @@ pub struct HudSnapshot {
     pub staff_open: bool,
     pub rides_count: u64,
     pub prize_left: u64,
+    /// Result of the last staff action (export, restock, new event).
+    pub staff_status: String,
 }
 
 /// Native-resolution Cairo Arabic RTL + English HUD compositor using static embedded Cairo Bold/Black.
@@ -402,7 +404,7 @@ impl CairoHudCanvas {
         if snap.staff_open {
             let cy = (h * 0.18) as i32;
             let cw = track_w;
-            self.fill_rect_fast(margin_x, cy, cw, (290.0 * s) as i32, [10, 12, 22, 235]);
+            self.fill_rect_fast(margin_x, cy, cw, (330.0 * s) as i32, [10, 12, 22, 235]);
             self.fill_rect_fast(margin_x, cy, cw, (5.0 * s).max(2.0) as i32, col_amber);
             let title = if is_rtl { "قائمة المشغّل" } else { "STAFF MENU" };
             let stats = format!(
@@ -429,6 +431,33 @@ impl CairoHudCanvas {
                 col_white,
                 false,
             );
+            let hints = if is_rtl {
+                "موافق تصدير  |  يسار إعادة التعبئة  |  يمين فعالية جديدة"
+            } else {
+                "OK EXPORT  |  LEFT RESTOCK  |  RIGHT NEW EVENT"
+            };
+            self.draw_text(
+                hints,
+                margin_x + (32.0 * s) as i32,
+                cy + (200.0 * s) as i32,
+                cw - (64.0 * s) as i32,
+                (34.0 * s).max(10.0),
+                Weight::BOLD,
+                col_amber,
+                is_rtl,
+            );
+            if !snap.staff_status.is_empty() {
+                self.draw_text(
+                    &snap.staff_status,
+                    margin_x + (32.0 * s) as i32,
+                    cy + (254.0 * s) as i32,
+                    cw - (64.0 * s) as i32,
+                    (32.0 * s).max(10.0),
+                    Weight::BOLD,
+                    col_white,
+                    false,
+                );
+            }
         }
 
         self.last_snapshot = Some(snap.clone());
@@ -636,6 +665,7 @@ mod tests {
             staff_open: false,
             rides_count: 1,
             prize_left: 10,
+            staff_status: String::new(),
         };
         let bytes = hud.update(&snap).expect("first frame must rasterize");
         let non_zero = bytes.as_chunks::<4>().0.iter().filter(|px| px[3] > 200).count();

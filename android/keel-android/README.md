@@ -25,3 +25,15 @@ Pair in isolation on first launch. The first cadence-capable sensor to complete
 notification setup is remembered. Staff can call KeelActivity.forgetPairedSensor()
 to clear that selection. Hold both direction keys for five seconds or tap the
 upper-left 64 dp square five times in three seconds to send the staff menu action.
+
+Sculpted zone models go in `assets/models/*.glb` (for example `sub.glb`,
+`rotors.glb` and the five zone files). On start-up KeelActivity copies them to
+`<filesDir>/models` on a background thread (skipping files already copied by the
+same APK) and then opens the kiosk with `nativeCreateWithStorage`, which keeps
+rides, the leaderboard and the prize journal in `<filesDir>/keel.db`. In the
+staff menu OK writes reports to `<filesDir>/reports`, LEFT restocks prizes and
+RIGHT starts a new event. `nativeCreate` still works for an in-memory kiosk.
+
+The JNI library links SQLite (`rusqlite` bundled), so cross-compiling
+`keel-android` for `aarch64-linux-android` needs the Android NDK clang on
+PATH (or `CC_aarch64_linux_android`), not only the Rust target.

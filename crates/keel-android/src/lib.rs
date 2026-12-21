@@ -1,8 +1,9 @@
 use jni::objects::{JClass, JObject, JString};
-use jni::sys::{jboolean, jint, jlong};
+use jni::sys::{jboolean, jint, jlong, jstring};
 use jni::JNIEnv;
 use keel_core::{SensorState, SkinPack};
 use keel_render::KeelSession;
+use std::path::Path;
 use std::sync::Mutex;
 
 #[cfg(target_os = "android")]
@@ -164,17 +165,63 @@ pub struct AndroidAppHandle {
 
 impl AndroidAppHandle {
     pub fn new(width: u32, height: u32, skin_json: Option<&str>) -> Self {
-        let skin = skin_json
-            .and_then(|s| SkinPack::from_json_str(s).ok())
-            .unwrap_or_default();
+        Self::from_session(width, height, KeelSession::new(parse_skin(skin_json)))
+    }
+
+    /// A kiosk handle persisted in `<files_dir>/keel.db`, with the sculpted
+    /// zone models read from `models_dir`. If the database cannot be opened
+    /// the kiosk still runs (in memory) and the reason is kept in
+    /// `session.storage_warnings`.
+    pub fn with_storage(
+        width: u32,
+        height: u32,
+        skin_json: Option<&str>,
+        files_dir: &Path,
+        models_dir: Option<&Path>,
+    ) -> Self {
+        let skin = parse_skin(skin_json);
+        let session = match KeelSession::with_storage(skin.clone(), models_dir, files_dir) {
+            Ok(session) => session,
+            Err(e) => {
+                let mut session = KeelSession::with_assets(skin, models_dir);
+                session.storage_warnings.push(format!("storage disabled: {e}"));
+                session
+            }
+        };
+        Self::from_session(width, height, session)
+    }
+
+    fn from_session(width: u32, height: u32, session: KeelSession) -> Self {
         Self {
-            session: KeelSession::new(skin),
+            session,
             width: width.max(1),
             height: height.max(1),
             #[cfg(target_os = "android")]
             render_host: None,
         }
     }
+
+    /// Writes the staff reports; returns the summary JSON path.
+    pub fn export_reports(&self) -> Result<String, String> {
+        self.session
+            .export_staff_reports()
+            .map(|paths| paths.summary_json.to_string_lossy().into_owned())
+    }
+}
+
+fn parse_skin(skin_json: Option<&str>) -> SkinPack {
+    skin_json
+        .and_then(|s| SkinPack::from_json_str(s).ok())
+        .unwrap_or_default()
+}
+
+fn read_jstring(env: &mut JNIEnv, value: &JString) -> Option<String> {
+    if value.is_null() {
+        return None;
+    }
+    env.get_string(value)
+        .ok()
+        .map(|s| s.to_string_lossy().into_owned())
 }
 
 fn with_handle<F: FnOnce(&mut AndroidAppHandle)>(handle: jlong, f: F) {
@@ -208,6 +255,53 @@ pub extern "system" fn Java_dev_keel_android_KeelNative_nativeCreate(
         json_opt.as_deref(),
     )));
     Box::into_raw(app) as jlong
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_keel_android_KeelNative_nativeCreateWithStorage(
+    mut env: JNIEnv,
+    _class: JClass,
+    width: jint,
+    height: jint,
+    skin_json: JString,
+    files_dir: JString,
+    models_dir: JString,
+) -> jlong {
+    let skin = read_jstring(&mut env, &skin_json);
+    let files = read_jstring(&mut env, &files_dir).filter(|d| !d.is_empty());
+    let models = read_jstring(&mut env, &models_dir).filter(|d| !d.is_empty());
+    let (w, h) = (width.max(1) as u32, height.max(1) as u32);
+    let handle = match files {
+        Some(files) => AndroidAppHandle::with_storage(
+            w,
+            h,
+            skin.as_deref(),
+            Path::new(&files),
+            models.as_deref().map(Path::new),
+        ),
+        None => AndroidAppHandle::from_session(
+            w,
+            h,
+            KeelSession::with_assets(parse_skin(skin.as_deref()), models.as_deref().map(Path::new)),
+        ),
+    };
+    Box::into_raw(Box::new(Mutex::new(handle))) as jlong
+}
+
+/// Writes the staff reports to `<filesDir>/reports/`. Returns the summary
+/// JSON path, or `null` when there is no storage or the export failed.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_keel_android_KeelNative_nativeExportReports(
+    env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) -> jstring {
+    let mut result = None;
+    with_handle(handle, |app| result = app.export_reports().ok());
+    match result.and_then(|path| env.new_string(path).ok()) {
+        Some(s) => s.into_raw(),
+        None => std::ptr::null_mut(),
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -356,5 +450,34 @@ mod tests {
         handle.session.on_csc_packet(0x02, 11, 2048, 2_000);
         handle.session.tick(2_016);
         assert_eq!(handle.session.current_rpm_x10, 600);
+    }
+
+    #[test]
+    fn storage_handle_persists_into_files_dir_and_exports_reports() {
+        let files = std::env::temp_dir().join(format!("keel-android-files-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&files);
+        let models = files.join("models");
+        std::fs::create_dir_all(&models).unwrap();
+        {
+            let handle = AndroidAppHandle::with_storage(1080, 1920, Some("not json"), &files, Some(&models));
+            assert!(handle.session.has_storage(), "{:?}", handle.session.storage_warnings);
+            assert!(files.join("keel.db").exists());
+            let summary = handle.export_reports().unwrap();
+            assert!(Path::new(&summary).starts_with(files.join("reports")));
+            assert!(Path::new(&summary).exists());
+        }
+        let plain = AndroidAppHandle::new(1080, 1920, None);
+        assert!(plain.export_reports().is_err(), "nativeCreate keeps the in-memory session");
+        let _ = std::fs::remove_dir_all(&files);
+    }
+
+    #[test]
+    fn unusable_files_dir_degrades_to_an_in_memory_kiosk() {
+        let blocker = std::env::temp_dir().join(format!("keel-android-blocker-{}", std::process::id()));
+        std::fs::write(&blocker, b"a file, not a folder").unwrap();
+        let handle = AndroidAppHandle::with_storage(1080, 1920, None, &blocker.join("files"), None);
+        assert!(!handle.session.has_storage());
+        assert!(handle.session.storage_warnings[0].starts_with("storage disabled"));
+        let _ = std::fs::remove_file(&blocker);
     }
 }

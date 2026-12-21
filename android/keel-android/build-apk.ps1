@@ -31,7 +31,8 @@ try {
     $tests = @(Get-ChildItem "$PSScriptRoot/test" -Filter '*Test.java' -Recurse)
     if (!$tests.Count) { throw 'No JVM tests found' }
     Invoke-CheckedTool javac (@('--release','11','-encoding','UTF-8','-d',"$work/tests",
-        "$src/ButtonMapper.java","$src/CscPacketParser.java","$src/RattleOracle.java") + $tests.FullName)
+        "$src/ButtonMapper.java","$src/CscPacketParser.java","$src/RattleOracle.java",
+        "$src/ModelAssetExtractor.java") + $tests.FullName)
     foreach ($test in $tests) {
         Invoke-CheckedTool java @('-cp',"$work/tests","dev.keel.android.$($test.BaseName)")
     }

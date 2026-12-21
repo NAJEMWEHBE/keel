@@ -1,7 +1,7 @@
 mod common;
 
 use common::{T0, TempDir, completed, db_with_event, ride};
-use keel_db::{DbError, KeelDb, RideOutcome};
+use keel_db::{DbError, EventStats, KeelDb, RideOutcome};
 
 #[test]
 fn file_db_opens_with_crash_safe_pragmas() {
@@ -178,4 +178,26 @@ fn record_ride_rejects_bad_input_without_writing() {
 
     assert!(db.rides_for_event("evt").unwrap().is_empty());
     assert!(db.pending_outbox(100).unwrap().is_empty());
+}
+
+#[test]
+fn event_stats_count_completed_rides_best_time_and_next_player() {
+    let mut db = db_with_event("evt");
+    assert_eq!(
+        db.event_stats("evt").unwrap(),
+        EventStats { completed_rides: 0, abandoned_rides: 0, best_time_ms: 0, next_player_id: 1 }
+    );
+    completed(&mut db, "evt", 1, 70_000);
+    completed(&mut db, "evt", 2, 55_000);
+    db.record_ride(&ride("evt", 3, 9_000, RideOutcome::Abandoned)).unwrap();
+    completed(&mut db, "evt", 3, 61_000);
+    db.start_new_event("evt-2", "Night Two", "default-abyss", 1_200_000, T0 + 5).unwrap();
+    completed(&mut db, "evt-2", 1, 40_000);
+
+    assert_eq!(
+        db.event_stats("evt").unwrap(),
+        EventStats { completed_rides: 3, abandoned_rides: 1, best_time_ms: 55_000, next_player_id: 4 }
+    );
+    assert_eq!(db.event_stats("evt-2").unwrap().best_time_ms, 40_000);
+    assert!(matches!(db.event_stats("missing"), Err(DbError::NotFound(_))));
 }

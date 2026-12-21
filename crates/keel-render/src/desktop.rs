@@ -20,6 +20,9 @@ pub struct DesktopConfig {
     pub autopedal_rpm_x10: u64,
     pub skin: SkinPack,
     pub models_dir: Option<PathBuf>,
+    /// Folder for the SQLite kiosk database (`keel.db`) and staff reports.
+    /// `None` keeps every ride in memory only.
+    pub data_dir: Option<PathBuf>,
 }
 
 impl Default for DesktopConfig {
@@ -31,6 +34,7 @@ impl Default for DesktopConfig {
             autopedal_rpm_x10: 0,
             skin: SkinPack::default(),
             models_dir: None,
+            data_dir: None,
         }
     }
 }
@@ -186,7 +190,10 @@ impl ApplicationHandler for DesktopApp {
 }
 
 pub fn run_desktop(cfg: DesktopConfig) -> Result<(), String> {
-    let mut session = KeelSession::with_assets(cfg.skin.clone(), cfg.models_dir.as_deref());
+    let mut session = match &cfg.data_dir {
+        Some(dir) => KeelSession::with_storage(cfg.skin.clone(), cfg.models_dir.as_deref(), dir)?,
+        None => KeelSession::with_assets(cfg.skin.clone(), cfg.models_dir.as_deref()),
+    };
     session.autopedal_rpm_x10 = cfg.autopedal_rpm_x10;
     let event_loop = EventLoop::new().map_err(|e| format!("event loop error: {e}"))?;
     let mut app = DesktopApp {

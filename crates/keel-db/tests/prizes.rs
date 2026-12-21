@@ -270,6 +270,23 @@ fn awards_require_a_completed_qualifying_ride_of_the_same_event() {
 }
 
 #[test]
+fn upsert_tier_enforces_the_protocol_valid_init_caps() {
+    let mut db = db_with_event("evt");
+    let cap = keel_core::brain::MAX_PRIZE_COUNT;
+    db.upsert_prize_tier(&tier("evt", "edge", cap, true, cap)).unwrap();
+    assert!(matches!(
+        db.upsert_prize_tier(&tier("evt", "stock", cap + 1, false, 0)),
+        Err(DbError::Invalid(_))
+    ));
+    assert!(matches!(
+        db.upsert_prize_tier(&tier("evt", "limit", 5, true, cap + 1)),
+        Err(DbError::Invalid(_))
+    ));
+    let ids: Vec<String> = db.prize_tiers("evt").unwrap().into_iter().map(|t| t.id).collect();
+    assert_eq!(ids, ["edge"], "rejected tiers write nothing");
+}
+
+#[test]
 fn upsert_tier_refuses_changes_that_break_proved_invariants() {
     let mut db = db_with_event("evt");
     db.upsert_prize_tier(&tier("evt", "gold", 5, true, 3))

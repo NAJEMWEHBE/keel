@@ -1,9 +1,12 @@
 use crate::text::{format_sensor_label, CairoHudCanvas, HudSnapshot};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
+use crate::storage::{system_epoch_ms, utc_day_key, ExportedReports, RideTelemetry, SessionStorage};
+use keel_core::brain::{TICK_ABANDONED, TICK_FINISHED, TICK_REJECTED};
+use keel_core::world::zone_tint;
 use keel_core::{
     CadenceTracker, Language, PbrPrimitiveMesh, RideEngine, RideState, SensorState, SkinPack,
-    TextureData, Vertex, WorldScene,
+    TextureData, Vertex, WorldScene, ZoneTint,
 };
 use std::path::Path;
 use wgpu::util::DeviceExt;
@@ -22,6 +25,8 @@ struct CameraUniform {
     fog_color: [f32; 4],
     sky_fog_color: [f32; 4],
     light_dir_boost: [f32; 4],
+    /// rgb = zone depth glow, w = overhead light shaft strength.
+    zone_fx: [f32; 4],
 }
 
 #[repr(C)]
@@ -74,6 +79,29 @@ pub struct KeelSession {
     pub prop_angle_rad: f32,
     pub current_rpm_x10: u64,
     pub boost_fov_blend: f32,
+    /// Telemetry of the ride in progress (or the last one).
+    pub telemetry: RideTelemetry,
+    /// Database row of the last persisted ride.
+    pub last_ride_id: Option<i64>,
+    /// Prize tier won by the last finished ride, if any.
+    pub last_prize_tier: Option<String>,
+    /// One-line result of the last staff action, shown in the staff menu.
+    pub staff_status: String,
+    /// Storage problems that did not stop the kiosk.
+    pub storage_warnings: Vec<String>,
+    /// Wall clock (epoch ms) for ride timestamps and prize days.
+    pub wall_clock_ms: fn() -> u64,
+    storage: Option<SessionStorage>,
+}
+
+fn prize_slot_from_skin(skin: &SkinPack) -> (bool, keel_core::PrizeSlot) {
+    match skin.prize_tiers.first() {
+        Some(tier) => (
+            tier.stock > 0,
+            keel_core::PrizeSlot::new(tier.stock, tier.has_cap, tier.day_limit),
+        ),
+        None => (false, keel_core::PrizeSlot::new(0, false, 0)),
+    }
 }
 
 impl KeelSession {
@@ -88,14 +116,7 @@ impl KeelSession {
 
     pub fn with_world(skin: SkinPack, world: WorldScene) -> Self {
         let language = skin.default_language;
-        let (stocked, prize) = if let Some(tier) = skin.prize_tiers.first() {
-            (
-                tier.stock > 0,
-                keel_core::PrizeSlot::new(tier.stock, tier.has_cap, tier.day_limit),
-            )
-        } else {
-            (false, keel_core::PrizeSlot::new(0, false, 0))
-        };
+        let (stocked, prize) = prize_slot_from_skin(&skin);
         let engine = RideEngine::new(
             keel_core::brain::DEFAULT_TRACK_LENGTH_MM,
             keel_core::brain::DEFAULT_MAX_BOOSTS,
@@ -121,7 +142,60 @@ impl KeelSession {
             prop_angle_rad: 0.0,
             current_rpm_x10: 0,
             boost_fov_blend: 0.0,
+            telemetry: RideTelemetry::default(),
+            last_ride_id: None,
+            last_prize_tier: None,
+            staff_status: String::new(),
+            storage_warnings: Vec::new(),
+            wall_clock_ms: system_epoch_ms,
+            storage: None,
         }
+    }
+
+    /// A session persisted in `<data_dir>/keel.db`.
+    ///
+    /// Opens (or creates) the database, makes sure an event is active,
+    /// upserts the skin's prize tiers, opens today's UTC prize day, and
+    /// restores the prize slot (from the journal), the top-10 leaderboard,
+    /// the completed-ride count, the best time and the next player id.
+    pub fn with_storage(skin: SkinPack, models_dir: Option<&Path>, data_dir: &Path) -> Result<Self, String> {
+        Self::with_storage_clock(skin, models_dir, data_dir, system_epoch_ms)
+    }
+
+    /// [`Self::with_storage`] with an explicit wall clock (epoch ms).
+    pub fn with_storage_clock(
+        skin: SkinPack,
+        models_dir: Option<&Path>,
+        data_dir: &Path,
+        wall_clock_ms: fn() -> u64,
+    ) -> Result<Self, String> {
+        let mut session = Self::with_assets(skin, models_dir);
+        session.wall_clock_ms = wall_clock_ms;
+        let now = wall_clock_ms();
+        let storage = SessionStorage::open(
+            data_dir,
+            &session.skin,
+            session.engine.track_length_mm,
+            now,
+            &mut session.storage_warnings,
+        )?;
+        storage.load_into(&mut session.engine, &session.skin)?;
+        session.storage = Some(storage);
+        Ok(session)
+    }
+
+    pub fn has_storage(&self) -> bool {
+        self.storage.is_some()
+    }
+
+    /// The data directory of a persisted session.
+    pub fn data_dir(&self) -> Option<&Path> {
+        self.storage.as_ref().map(|s| s.data_dir.as_path())
+    }
+
+    /// The active event of a persisted session.
+    pub fn event_id(&self) -> Option<&str> {
+        self.storage.as_ref().map(|s| s.event_id.as_str())
     }
 
     pub fn on_csc_packet(&mut self, flags: u8, revs: u16, time_1024: u16, now_ms: u64) {
@@ -133,10 +207,51 @@ impl KeelSession {
     pub fn on_sensor_state(&mut self, state: SensorState, name: String) {
         self.sensor_state = state;
         self.sensor_name = name;
+        if state == SensorState::Connected && self.engine.state == RideState::WakeWait {
+            self.wake_to_countdown();
+        }
+    }
+
+    /// `START 1`: the protocol's only way out of WakeWait into Countdown.
+    fn wake_to_countdown(&mut self) {
+        if self.engine.start(true) && self.engine.state == RideState::Countdown {
+            self.countdown_ms = 2_400;
+        }
     }
 
     pub fn on_button(&mut self, button_code: i32, pressed: bool) {
         if !pressed {
+            return;
+        }
+        if self.staff_menu_open {
+            match button_code {
+                BUTTON_STAFF_MENU => self.staff_menu_open = false,
+                BUTTON_LANG_TOGGLE => self.language = self.language.toggle(),
+                BUTTON_OK_BOOST => {
+                    self.staff_status = match self.export_staff_reports() {
+                        Ok(paths) => format!("EXPORTED {}", file_name(&paths.summary_json)),
+                        Err(e) => format!("EXPORT FAILED: {e}"),
+                    };
+                }
+                BUTTON_LEFT => {
+                    self.staff_status = match self.staff_restock_prizes() {
+                        Ok(()) => "PRIZES RESTOCKED".into(),
+                        Err(e) => format!("RESTOCK FAILED: {e}"),
+                    };
+                }
+                BUTTON_RIGHT => {
+                    let name = format!(
+                        "{} {}",
+                        self.skin.title_en,
+                        utc_day_key((self.wall_clock_ms)())
+                    );
+                    self.staff_status = match self.staff_new_event(&name) {
+                        Ok(()) => "NEW EVENT STARTED".into(),
+                        Err(e) => format!("NEW EVENT FAILED: {e}"),
+                    };
+                }
+                _ => {}
+            }
             return;
         }
         match button_code {
@@ -161,7 +276,8 @@ impl KeelSession {
                 self.language = self.language.toggle();
             }
             BUTTON_STAFF_MENU => {
-                self.staff_menu_open = !self.staff_menu_open;
+                self.staff_menu_open = true;
+                self.staff_status.clear();
             }
             BUTTON_LEFT | BUTTON_RIGHT if self.engine.state == RideState::Attract => {
                 self.language = self.language.toggle();
@@ -203,9 +319,10 @@ impl KeelSession {
                 }
             }
             RideState::WakeWait => {
-                self.engine.step_tick(dt_ms, rpm_x10);
-                if self.engine.state == RideState::Countdown {
-                    self.countdown_ms = 2_400;
+                // TICK is a no-op in WakeWait; the first pedal stroke from the
+                // waking sensor is the protocol's START 1.
+                if rpm_x10 > 0 {
+                    self.wake_to_countdown();
                 }
             }
             RideState::Countdown => {
@@ -217,15 +334,21 @@ impl KeelSession {
                 }
             }
             RideState::Ride => {
-                self.engine.step_tick(dt_ms, rpm_x10);
-                if self.engine.state == RideState::Finish {
-                    self.finish_hold_ms = 10_000;
-                    if let Some(tier) = self.skin.prize_tiers.first()
-                        && (self.engine.stocked || self.engine.prize.has_cap)
-                        && self.engine.elapsed_ms <= tier.max_time_ms
-                    {
-                        self.engine.try_award_prize();
+                if self.engine.elapsed_ms == 0 {
+                    self.telemetry = RideTelemetry::begin((self.wall_clock_ms)());
+                }
+                let player_id = self.engine.next_player_id;
+                let code = self.engine.step_tick(dt_ms, rpm_x10);
+                if code != TICK_REJECTED {
+                    self.telemetry.sample(dt_ms, rpm_x10, self.engine.speed_mms);
+                }
+                match code {
+                    TICK_FINISHED => {
+                        self.finish_hold_ms = 10_000;
+                        self.on_ride_finished(player_id);
                     }
+                    TICK_ABANDONED => self.on_ride_abandoned(player_id),
+                    _ => {}
                 }
             }
             RideState::Finish => {
@@ -238,6 +361,125 @@ impl KeelSession {
         }
     }
 
+    fn on_ride_finished(&mut self, player_id: u64) {
+        self.last_prize_tier = None;
+        let elapsed_ms = self.engine.elapsed_ms;
+        let Some(storage) = self.storage.as_mut() else {
+            if let Some(tier) = self.skin.prize_tiers.first()
+                && (self.engine.stocked || self.engine.prize.has_cap)
+                && elapsed_ms <= tier.max_time_ms
+                && self.engine.try_award_prize()
+            {
+                self.last_prize_tier = Some(tier.id.clone());
+            }
+            return;
+        };
+        let now = (self.wall_clock_ms)();
+        let ride_id = match storage.record_ride(
+            &self.skin.id,
+            player_id,
+            elapsed_ms,
+            self.engine.boosts_used,
+            &self.telemetry,
+            keel_db::RideOutcome::Completed,
+            now,
+        ) {
+            Ok(id) => id,
+            Err(e) => {
+                // Never award a prize for a ride the database did not keep.
+                self.storage_warnings.push(format!("ride not saved: {e}"));
+                return;
+            }
+        };
+        self.last_ride_id = Some(ride_id);
+        storage.roll_day(&self.skin, now, &mut self.storage_warnings);
+        match storage.award(&self.skin, ride_id, elapsed_ms, now) {
+            Ok(tier) => self.last_prize_tier = tier,
+            Err(e) => self.storage_warnings.push(format!("prize award failed: {e}")),
+        }
+        if let Err(e) = storage.load_prize(&mut self.engine, &self.skin) {
+            self.storage_warnings.push(format!("prize reload failed: {e}"));
+        }
+        match storage.leaderboard() {
+            Ok(board) => {
+                self.engine.leaderboard = board;
+                self.engine.last_finish_rank = self.engine.rank_of(player_id, elapsed_ms);
+            }
+            Err(e) => self.storage_warnings.push(format!("leaderboard reload failed: {e}")),
+        }
+    }
+
+    fn on_ride_abandoned(&mut self, player_id: u64) {
+        let Some(storage) = self.storage.as_mut() else {
+            return;
+        };
+        let now = (self.wall_clock_ms)();
+        match storage.record_ride(
+            &self.skin.id,
+            player_id,
+            self.engine.elapsed_ms,
+            self.engine.boosts_used,
+            &self.telemetry,
+            keel_db::RideOutcome::Abandoned,
+            now,
+        ) {
+            Ok(id) => self.last_ride_id = Some(id),
+            Err(e) => self.storage_warnings.push(format!("abandoned ride not saved: {e}")),
+        }
+    }
+
+    /// Staff: writes the active event's rides CSV and summary JSON into
+    /// `<data_dir>/reports/`.
+    pub fn export_staff_reports(&self) -> Result<ExportedReports, String> {
+        self.storage
+            .as_ref()
+            .ok_or_else(|| "no data directory configured".to_string())?
+            .export()
+    }
+
+    /// Staff: refills every prize tier to its start stock (journalled when
+    /// persisted). Today's wins are kept.
+    pub fn staff_restock_prizes(&mut self) -> Result<(), String> {
+        match self.storage.as_mut() {
+            Some(storage) => {
+                let now = (self.wall_clock_ms)();
+                storage.restock(&self.skin, now)?;
+                storage.load_prize(&mut self.engine, &self.skin)
+            }
+            None => {
+                self.engine.refill_stock();
+                Ok(())
+            }
+        }
+    }
+
+    /// Staff: archives the active event and starts a new one with a clean
+    /// leaderboard, ride count and fresh prize stock.
+    pub fn staff_new_event(&mut self, name: &str) -> Result<(), String> {
+        if let Some(storage) = self.storage.as_mut() {
+            let now = (self.wall_clock_ms)();
+            storage.new_event(
+                name,
+                &self.skin,
+                self.engine.track_length_mm,
+                now,
+                &mut self.storage_warnings,
+            )?;
+            self.engine.new_event();
+            storage.load_into(&mut self.engine, &self.skin)?;
+        } else {
+            self.engine.new_event();
+            let (stocked, prize) = prize_slot_from_skin(&self.skin);
+            self.engine.stocked = stocked;
+            self.engine.prize = prize;
+        }
+        self.countdown_ms = 0;
+        self.finish_hold_ms = 0;
+        self.last_ride_id = None;
+        self.last_prize_tier = None;
+        Ok(())
+    }
+
     pub fn active_progress(&self) -> f32 {
         match self.engine.state {
             RideState::Attract | RideState::WakeWait => self.attract_t,
@@ -248,10 +490,17 @@ impl KeelSession {
     }
 }
 
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
 pub struct KeelRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     pipeline_3d: wgpu::RenderPipeline,
+    pipeline_glow: wgpu::RenderPipeline,
     pipeline_fx: wgpu::RenderPipeline,
     pipeline_hud: wgpu::RenderPipeline,
     camera_buf: wgpu::Buffer,
@@ -302,6 +551,7 @@ impl KeelRenderer {
             fog_color: [0.01, 0.05, 0.11, 0.65],
             sky_fog_color: [0.04, 0.16, 0.28, 0.010],
             light_dir_boost: [0.22, 0.96, 0.18, 0.0],
+            zone_fx: [0.0, 0.0, 0.0, 1.0],
         };
         let camera_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("keel-camera-ubo"),
@@ -428,7 +678,7 @@ impl KeelRenderer {
             vertex: wgpu::VertexState {
                 module: &shader_3d,
                 entry_point: Some("vs_main"),
-                buffers: &[vertex_layout, instance_layout],
+                buffers: &[vertex_layout.clone(), instance_layout.clone()],
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             },
             fragment: Some(wgpu::FragmentState {
@@ -450,6 +700,50 @@ impl KeelRenderer {
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: wgpu::TextureFormat::Depth24Plus,
                 depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::Less,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        // Boost halo rings: same vertex path, feathered additive glow, no depth writes.
+        let pipeline_glow = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("keel-turbine-halo-pipeline"),
+            layout: Some(&pipeline_layout_3d),
+            vertex: wgpu::VertexState {
+                module: &shader_3d,
+                entry_point: Some("vs_main"),
+                buffers: &[vertex_layout, instance_layout],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader_3d,
+                entry_point: Some("fs_glow"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::One,
+                            dst_factor: wgpu::BlendFactor::One,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                        alpha: wgpu::BlendComponent::OVER,
+                    }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth24Plus,
+                depth_write_enabled: false,
                 depth_compare: wgpu::CompareFunction::Less,
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
@@ -597,6 +891,7 @@ impl KeelRenderer {
             device,
             queue,
             pipeline_3d,
+            pipeline_glow,
             pipeline_fx,
             pipeline_hud,
             camera_buf,
@@ -657,16 +952,7 @@ impl KeelRenderer {
         let proj = Mat4::perspective_rh(fov_deg.to_radians(), aspect, 0.25, 320.0);
         let view_proj = proj * view;
 
-        let fog = lerp_rgb(
-            session.skin.surface_water_color,
-            session.skin.abyss_water_color,
-            progress,
-        );
-        let sky_fog = [
-            (fog[0] * 1.45 + 0.02).min(0.32),
-            (fog[1] * 1.55 + 0.06).min(0.55),
-            (fog[2] * 1.45 + 0.10).min(0.68),
-        ];
+        let (fog, sky_fog, tint) = water_colors(&session.skin, progress);
         let caustic_strength = (1.0 - progress * 0.72).clamp(0.18, 1.0);
         let fog_density = 0.0085 + progress * 0.0055;
 
@@ -676,6 +962,12 @@ impl KeelRenderer {
             fog_color: [fog[0], fog[1], fog[2], caustic_strength],
             sky_fog_color: [sky_fog[0], sky_fog[1], sky_fog[2], fog_density],
             light_dir_boost: [0.22, 0.96, 0.16, session.boost_fov_blend],
+            zone_fx: [
+                tint.depth_glow[0],
+                tint.depth_glow[1],
+                tint.depth_glow[2],
+                tint.shaft_strength,
+            ],
         };
         self.queue.write_buffer(&self.camera_buf, 0, bytemuck::bytes_of(&ubo));
 
@@ -797,14 +1089,19 @@ impl KeelRenderer {
                     inst_stride,
                 );
             }
-            draw_dynamic_mesh(
-                &mut pass,
-                &self.meshes,
-                session.world.plume_mesh_id,
-                &self.dynamic_instance_buf,
-                1,
-                inst_stride,
-            );
+            // Translucent amber-cyan turbine halo rings, added over the opaque scene.
+            if boost_active {
+                pass.set_pipeline(&self.pipeline_glow);
+                pass.set_bind_group(0, &self.camera_bind_group, &[]);
+                draw_dynamic_mesh(
+                    &mut pass,
+                    &self.meshes,
+                    session.world.plume_mesh_id,
+                    &self.dynamic_instance_buf,
+                    1,
+                    inst_stride,
+                );
+            }
 
             // Volumetric underwater light shafts
             if self.fx_vertex_count > 0 {
@@ -1012,22 +1309,41 @@ fn build_hud_snapshot(session: &KeelSession, width: u32, height: u32) -> HudSnap
         staff_open: session.staff_menu_open,
         rides_count: session.engine.completed_rides,
         prize_left: session.engine.prize.left_for_slot(session.engine.stocked),
+        staff_status: session.staff_status.clone(),
     }
+}
+
+/// The water fog and upper scatter at dive `progress`: the five-zone palette
+/// ([`keel_core::world::zone_tint`]) blended with the skin's own water colours
+/// so branded skins keep their hue.
+fn water_colors(skin: &SkinPack, progress: f32) -> ([f32; 3], [f32; 3], ZoneTint) {
+    let tint = zone_tint(progress);
+    let skin_fog = lerp_rgb(skin.surface_water_color, skin.abyss_water_color, progress);
+    let fog = lerp_rgb(skin_fog, tint.fog, 0.72);
+    let skin_sky = [
+        (skin_fog[0] * 1.45 + 0.02).min(0.32),
+        (skin_fog[1] * 1.55 + 0.06).min(0.55),
+        (skin_fog[2] * 1.45 + 0.10).min(0.68),
+    ];
+    let sky = lerp_rgb(skin_sky, tint.sky, 0.72);
+    (fog, sky, tint)
 }
 
 fn build_volumetric_shafts(world: &WorldScene) -> Vec<FxVertex> {
     let mut verts = Vec::new();
-    let shafts = 18usize;
+    let shafts = 24usize;
     for i in 0..shafts {
         let t = (i as f32 + 0.5) / shafts as f32;
         let frame = world.track.sample_frame(t);
         let side = if i % 2 == 0 { -4.5 } else { 4.5 };
-        let top = frame.position + frame.right * (side + 2.5) + Vec3::Y * 22.0;
-        let bot = frame.position + frame.right * (side - 3.5) - Vec3::Y * 14.0;
-        let half_top = frame.right * 2.2;
-        let half_bot = frame.right * 5.2;
-        let alpha = (0.14 * (1.0 - t * 0.55)).max(0.03);
-        let col = [0.42, 0.78, 0.96, alpha];
+        let top = frame.position + frame.right * (side + 2.5) + Vec3::Y * 24.0;
+        let bot = frame.position + frame.right * (side - 3.5) - Vec3::Y * 15.0;
+        let half_top = frame.right * 2.4;
+        let half_bot = frame.right * 5.8;
+        // Strong overhead shafts that thin out with depth; the shader scales
+        // them again by each zone's shaft strength.
+        let alpha = (0.20 * (1.0 - t * 0.5)).max(0.045);
+        let col = [0.46, 0.80, 0.98, alpha];
 
         let p0 = (top - half_top).to_array();
         let p1 = (top + half_top).to_array();
@@ -1356,5 +1672,284 @@ mod tests {
         assert!(session.engine.elapsed_ms <= 10_000);
         assert_eq!(session.engine.prize.stock, 2);
         assert_eq!(session.engine.prize.won_today, 1);
+    }
+
+    // ----- WakeWait ------------------------------------------------------
+
+    #[test]
+    fn sleeping_bike_wakes_from_wake_wait_on_the_first_pedal_stroke() {
+        let mut session = KeelSession::new(SkinPack::default());
+        session.on_sensor_state(SensorState::Sleeping, "S3".into());
+        session.on_button(BUTTON_OK_BOOST, true);
+        assert_eq!(session.engine.state, RideState::WakeWait);
+        for i in 1..=5 {
+            session.tick(i * 100);
+        }
+        assert_eq!(session.engine.state, RideState::WakeWait, "no cadence: stays asleep");
+        session.simulated_rpm_x10 = 900;
+        session.tick(600);
+        assert_eq!(session.engine.state, RideState::Countdown);
+        assert_eq!(session.countdown_ms, 2_400);
+        for i in 7..=40 {
+            session.simulated_rpm_x10 = 900;
+            session.tick(i * 100);
+        }
+        assert_eq!(session.engine.state, RideState::Ride, "countdown runs into the ride");
+        assert!(session.engine.distance_mm > 0);
+    }
+
+    #[test]
+    fn sensor_connecting_wakes_wake_wait_into_countdown() {
+        let mut session = KeelSession::new(SkinPack::default());
+        session.on_sensor_state(SensorState::Sleeping, "S3".into());
+        session.on_button(BUTTON_OK_BOOST, true);
+        assert_eq!(session.engine.state, RideState::WakeWait);
+        session.on_sensor_state(SensorState::Connected, "S3".into());
+        assert_eq!(session.engine.state, RideState::Countdown);
+        assert_eq!(session.countdown_ms, 2_400);
+    }
+
+    // ----- SQLite persistence --------------------------------------------
+
+    struct TempData(std::path::PathBuf);
+
+    impl TempData {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "keel-session-{tag}-{}-{}",
+                std::process::id(),
+                system_epoch_ms()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempData {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn prize_skin(stock: u64, has_cap: bool, day_limit: u64, max_time_ms: u64) -> SkinPack {
+        let mut skin = SkinPack::default();
+        skin.prize_tiers.push(keel_core::PrizeTierConfig {
+            id: "fast".into(),
+            label_en: "FAST PRIZE".into(),
+            label_ar: "جائزة".into(),
+            max_time_ms,
+            stock,
+            has_cap,
+            day_limit,
+        });
+        skin
+    }
+
+    /// Pedals at `rpm_x10` from Attract until the ride ends (finish or
+    /// abandon), then lets the finish screen time out back to Attract.
+    fn ride_once(session: &mut KeelSession, clock: &mut u64, rpm_x10: u64, quit_after_ms: Option<u64>) -> RideState {
+        session.engine.track_length_mm = 40_000;
+        session.autopedal_rpm_x10 = rpm_x10;
+        let mut ridden_ms = 0;
+        let mut seen_ride = false;
+        for _ in 0..2_000 {
+            *clock += 100;
+            if session.engine.state == RideState::Ride {
+                seen_ride = true;
+                ridden_ms += 100;
+                if quit_after_ms.is_some_and(|q| ridden_ms >= q) {
+                    session.autopedal_rpm_x10 = 0;
+                }
+            }
+            session.tick(*clock);
+            if seen_ride && session.engine.state != RideState::Ride {
+                let end = session.engine.state;
+                session.autopedal_rpm_x10 = 0;
+                for _ in 0..120 {
+                    *clock += 100;
+                    session.tick(*clock);
+                }
+                assert_eq!(session.engine.state, RideState::Attract);
+                return end;
+            }
+        }
+        panic!("ride never ended");
+    }
+
+    #[test]
+    fn storage_session_persists_rides_and_prizes_and_restores_them_after_reboot() {
+        let data = TempData::new("reboot");
+        let skin = prize_skin(2, true, 5, 60_000);
+        let mut clock = 0u64;
+        let (event_id, best) = {
+            let mut session = KeelSession::with_storage(skin.clone(), None, &data.0).unwrap();
+            assert!(session.has_storage());
+            assert!(data.0.join("keel.db").exists());
+            assert_eq!((session.engine.prize.stock, session.engine.prize.won_today), (2, 0));
+            assert!(session.engine.stocked);
+
+            assert_eq!(ride_once(&mut session, &mut clock, 1_100, None), RideState::Finish);
+            assert_eq!(session.last_prize_tier.as_deref(), Some("fast"));
+            assert_eq!(session.engine.prize.stock, 1);
+            assert_eq!(session.engine.last_finish_rank, Some(1));
+
+            assert_eq!(ride_once(&mut session, &mut clock, 1_100, Some(500)), RideState::Attract, "abandoned");
+            assert_eq!(ride_once(&mut session, &mut clock, 900, None), RideState::Finish);
+            assert_eq!(session.engine.prize.stock, 0);
+            assert_eq!(session.engine.completed_rides, 2);
+            assert!(session.storage_warnings.is_empty(), "{:?}", session.storage_warnings);
+            (session.event_id().unwrap().to_string(), session.engine.best_time_ms)
+        };
+
+        // Every ride, its telemetry and both awards are in the database.
+        let db = keel_db::KeelDb::open(&data.0.join("keel.db")).unwrap();
+        let rides = db.rides_for_event(&event_id).unwrap();
+        assert_eq!(rides.len(), 3);
+        assert_eq!(rides[1].ride.outcome, keel_db::RideOutcome::Abandoned);
+        assert_eq!(rides[0].ride.player_id, 1);
+        assert_eq!(rides[1].ride.player_id, 2, "abandoned rider keeps the next id");
+        assert_eq!(rides[2].ride.player_id, 2);
+        assert_eq!(rides[0].ride.peak_rpm_x10, 1_100);
+        assert_eq!(rides[0].ride.avg_rpm_x10, 1_100);
+        assert_eq!(rides[0].ride.peak_kmh_x10, 799);
+        assert!(rides[0].ride.finished_at_ms >= rides[0].ride.started_at_ms);
+        for r in [&rides[0], &rides[2]] {
+            assert!(db.prize_award_for_ride(r.ride_id).unwrap().is_some());
+        }
+        drop(db);
+
+        // Reboot: the engine comes back exactly where it was.
+        let session = KeelSession::with_storage(skin, None, &data.0).unwrap();
+        assert_eq!(session.event_id(), Some(event_id.as_str()));
+        assert_eq!((session.engine.prize.stock, session.engine.prize.won_today), (0, 2));
+        assert_eq!(session.engine.completed_rides, 2);
+        assert_eq!(session.engine.best_time_ms, best);
+        assert_eq!(session.engine.next_player_id, 3);
+        assert_eq!(session.engine.leaderboard.len(), 2);
+        assert_eq!(session.engine.leaderboard[0].time_ms, best);
+    }
+
+    #[test]
+    fn storage_session_never_awards_a_slow_ride() {
+        let data = TempData::new("slow");
+        let mut session = KeelSession::with_storage(prize_skin(3, true, 3, 1_000), None, &data.0).unwrap();
+        let mut clock = 0;
+        assert_eq!(ride_once(&mut session, &mut clock, 600, None), RideState::Finish);
+        assert_eq!(session.last_prize_tier, None);
+        assert_eq!((session.engine.prize.stock, session.engine.prize.won_today), (3, 0));
+        let ride_id = session.last_ride_id.unwrap();
+        let db = keel_db::KeelDb::open(&data.0.join("keel.db")).unwrap();
+        assert!(db.prize_award_for_ride(ride_id).unwrap().is_none());
+    }
+
+    static ROLLOVER_CLOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    fn rollover_clock() -> u64 {
+        ROLLOVER_CLOCK.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[test]
+    fn daily_cap_reopens_at_utc_midnight() {
+        let data = TempData::new("midnight");
+        // 2026-12-25 23:00 UTC
+        ROLLOVER_CLOCK.store(1_798_239_600_000, std::sync::atomic::Ordering::SeqCst);
+        let mut session =
+            KeelSession::with_storage_clock(prize_skin(5, true, 1, 60_000), None, &data.0, rollover_clock).unwrap();
+        let mut clock = 0;
+        ride_once(&mut session, &mut clock, 1_100, None);
+        assert_eq!(session.last_prize_tier.as_deref(), Some("fast"));
+        ride_once(&mut session, &mut clock, 1_100, None);
+        assert_eq!(session.last_prize_tier, None, "daily cap of 1 reached");
+        assert_eq!(session.engine.prize.won_today, 1);
+        // 2026-12-26 00:30 UTC: a new prize day.
+        ROLLOVER_CLOCK.store(1_798_245_000_000, std::sync::atomic::Ordering::SeqCst);
+        ride_once(&mut session, &mut clock, 1_100, None);
+        assert_eq!(session.last_prize_tier.as_deref(), Some("fast"));
+        assert_eq!((session.engine.prize.stock, session.engine.prize.won_today), (3, 1));
+    }
+
+    #[test]
+    fn staff_menu_buttons_export_restock_and_start_a_new_event() {
+        let data = TempData::new("staff");
+        let mut session = KeelSession::with_storage(prize_skin(2, false, 0, 60_000), None, &data.0).unwrap();
+        let mut clock = 0;
+        ride_once(&mut session, &mut clock, 1_100, None);
+        assert_eq!(session.engine.prize.stock, 1);
+        let first_event = session.event_id().unwrap().to_string();
+
+        session.on_button(BUTTON_STAFF_MENU, true);
+        assert!(session.staff_menu_open);
+
+        // OK exports instead of starting a ride.
+        session.on_button(BUTTON_OK_BOOST, true);
+        assert_eq!(session.engine.state, RideState::Attract);
+        assert!(session.staff_status.starts_with("EXPORTED"), "{}", session.staff_status);
+        let reports = data.0.join("reports");
+        let files: Vec<_> = std::fs::read_dir(&reports).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(files.len(), 2, "{files:?}");
+        let exported = session.export_staff_reports().unwrap();
+        assert!(exported.rides_csv.starts_with(&reports) && exported.rides_csv.exists());
+        assert!(exported.summary_json.exists());
+
+        // LEFT restocks.
+        session.on_button(BUTTON_LEFT, true);
+        assert_eq!(session.staff_status, "PRIZES RESTOCKED");
+        assert_eq!(session.engine.prize.stock, 2);
+        assert_eq!(session.language, SkinPack::default().default_language, "LEFT no longer toggles language");
+
+        // RIGHT starts a new event with a clean board.
+        session.on_button(BUTTON_RIGHT, true);
+        assert_eq!(session.staff_status, "NEW EVENT STARTED");
+        let second_event = session.event_id().unwrap().to_string();
+        assert_ne!(first_event, second_event);
+        assert_eq!(session.engine.completed_rides, 0);
+        assert!(session.engine.leaderboard.is_empty());
+        assert_eq!(session.engine.next_player_id, 1);
+        assert_eq!(session.engine.prize.stock, 2);
+
+        session.on_button(BUTTON_STAFF_MENU, true);
+        assert!(!session.staff_menu_open);
+
+        let db = keel_db::KeelDb::open(&data.0.join("keel.db")).unwrap();
+        let events = db.list_events().unwrap();
+        assert_eq!(events.len(), 2, "the old event is archived, never deleted");
+        assert!(!db.get_event(&first_event).unwrap().unwrap().is_active);
+        assert_eq!(db.active_event().unwrap().unwrap().id, second_event);
+        assert_eq!(db.rides_for_event(&first_event).unwrap().len(), 1);
+        drop(db);
+
+        // A reboot keeps the new event.
+        drop(session);
+        let session = KeelSession::with_storage(prize_skin(2, false, 0, 60_000), None, &data.0).unwrap();
+        assert_eq!(session.event_id(), Some(second_event.as_str()));
+        assert_eq!(session.engine.completed_rides, 0);
+    }
+
+    #[test]
+    fn staff_actions_without_storage_stay_in_memory() {
+        let mut session = KeelSession::new(prize_skin(3, true, 3, 60_000));
+        assert!(!session.has_storage());
+        assert!(session.export_staff_reports().is_err());
+        assert!(session.engine.try_award_prize());
+        session.staff_restock_prizes().unwrap();
+        assert_eq!(session.engine.prize.stock, 3);
+        session.engine.completed_rides = 4;
+        session.staff_new_event("Night Two").unwrap();
+        assert_eq!(session.engine.completed_rides, 0);
+        assert_eq!((session.engine.prize.stock, session.engine.prize.won_today), (3, 0));
+        session.on_button(BUTTON_STAFF_MENU, true);
+        session.on_button(BUTTON_OK_BOOST, true);
+        assert!(session.staff_status.starts_with("EXPORT FAILED"));
+    }
+
+    #[test]
+    fn water_colors_follow_the_five_zone_palette() {
+        let skin = SkinPack::default();
+        let (surface, _, _) = water_colors(&skin, 0.1);
+        let (cathedral, _, _) = water_colors(&skin, 0.5);
+        let (vault, _, vault_tint) = water_colors(&skin, 0.9);
+        assert!(surface[1] > cathedral[1] && cathedral[2] > cathedral[1] * 2.0);
+        assert!(vault[0] + vault[1] + vault[2] < cathedral[0] + cathedral[1] + cathedral[2]);
+        assert!(vault_tint.depth_glow[0] > 0.4);
     }
 }
