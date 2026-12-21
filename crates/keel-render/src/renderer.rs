@@ -183,7 +183,10 @@ impl KeelSession {
                 self.engine.step_tick(dt_ms, rpm_x10);
                 if self.engine.state == RideState::Finish {
                     self.finish_hold_ms = 10_000;
-                    if self.engine.stocked || self.engine.prize.has_cap {
+                    if let Some(tier) = self.skin.prize_tiers.first()
+                        && (self.engine.stocked || self.engine.prize.has_cap)
+                        && self.engine.elapsed_ms <= tier.max_time_ms
+                    {
                         self.engine.try_award_prize();
                     }
                 }
@@ -792,11 +795,11 @@ fn build_hud_overlay(session: &KeelSession, width: u32, height: u32) -> Vec<HudV
     let zone_en = session.skin.zone_label(zone_idx, Language::En);
     hud.text_norm(&session.skin.brand_en, 0.07, 0.042, scale * 0.9, accent);
     hud.text_norm(zone_en, 0.07, 0.076, scale * 1.05, white);
-    let lang_tag = match session.language {
-        Language::En => "EN",
-        Language::Ar => "AR-RTL",
+    let (lang_tag, lang_x) = match session.language {
+        Language::En => ("EN", 0.84),
+        Language::Ar => ("AR-RTL", 0.72),
     };
-    hud.text_norm(lang_tag, 0.80, 0.044, scale * 0.85, glow);
+    hud.text_norm(lang_tag, lang_x, 0.044, scale * 0.85, glow);
 
     // Depth progress bar right under top banner
     let prog = session.active_progress();
@@ -976,5 +979,63 @@ mod tests {
         let meta = std::fs::metadata(&out).unwrap();
         assert!(meta.len() > 2_000, "PNG should contain real 3D geometry + HUD");
         let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn slow_rider_does_not_win_prize_past_max_time_ms() {
+        let mut skin = SkinPack::default();
+        skin.prize_tiers.push(keel_core::PrizeTierConfig {
+            id: "fast".into(),
+            label_en: "FAST PRIZE".into(),
+            label_ar: "جائزة".into(),
+            max_time_ms: 1_000,
+            stock: 3,
+            has_cap: true,
+            day_limit: 3,
+        });
+        let mut session = KeelSession::new(skin);
+        session.engine.track_length_mm = 40_000;
+        session.autopedal_rpm_x10 = 600;
+        session.engine.start(true);
+        session.engine.begin_ride();
+        for i in 1..=200 {
+            if session.engine.state == RideState::Finish {
+                break;
+            }
+            session.tick(i * 100);
+        }
+        assert_eq!(session.engine.state, RideState::Finish);
+        assert!(session.engine.elapsed_ms > 1_000);
+        assert_eq!(session.engine.prize.stock, 3, "slow rider must not consume prize stock");
+        assert_eq!(session.engine.prize.won_today, 0);
+    }
+
+    #[test]
+    fn fast_rider_within_max_time_ms_wins_prize() {
+        let mut skin = SkinPack::default();
+        skin.prize_tiers.push(keel_core::PrizeTierConfig {
+            id: "fast".into(),
+            label_en: "FAST PRIZE".into(),
+            label_ar: "جائزة".into(),
+            max_time_ms: 10_000,
+            stock: 3,
+            has_cap: true,
+            day_limit: 3,
+        });
+        let mut session = KeelSession::new(skin);
+        session.engine.track_length_mm = 40_000;
+        session.autopedal_rpm_x10 = 1_100;
+        session.engine.start(true);
+        session.engine.begin_ride();
+        for i in 1..=200 {
+            if session.engine.state == RideState::Finish {
+                break;
+            }
+            session.tick(i * 100);
+        }
+        assert_eq!(session.engine.state, RideState::Finish);
+        assert!(session.engine.elapsed_ms <= 10_000);
+        assert_eq!(session.engine.prize.stock, 2);
+        assert_eq!(session.engine.prize.won_today, 1);
     }
 }

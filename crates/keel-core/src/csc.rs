@@ -101,10 +101,10 @@ impl CadenceTracker {
                 self.last_event_time = Some(event_time_1024);
 
                 if d_revs > 0 && d_time > 0 {
-                    // rpm_x10 = d_revs * 600 * 1024 / d_time
-                    let computed = (d_revs * 614_400) / d_time;
-                    if computed <= MAX_VALID_RPM_X10 {
-                        self.rpm_x10 = computed;
+                    // Strict <= 250.0 RPM check matching Java CscPacketParser bit-for-bit.
+                    let numerator = d_revs.saturating_mul(614_400);
+                    if numerator <= MAX_VALID_RPM_X10.saturating_mul(d_time) {
+                        self.rpm_x10 = numerator / d_time;
                         self.last_pedal_wall_ms = Some(now_ms);
                     }
                 } else {
@@ -178,5 +178,13 @@ mod tests {
         assert_eq!(tracker.current_rpm_x10(4000), 600);
         // Drops to 0 at 2.5s timeout
         assert_eq!(tracker.current_rpm_x10(4500), 0);
+    }
+
+    #[test]
+    fn rejects_strict_over_250_rpm_matching_java_parser() {
+        let mut tracker = CadenceTracker::new();
+        assert_eq!(tracker.on_crank_sample(0, 0, 0), 0);
+        // 10 revs / 2457 ticks = 250.061 RPM -> strictly > 250.0 -> rejected
+        assert_eq!(tracker.on_crank_sample(10, 2457, 1000), 0);
     }
 }

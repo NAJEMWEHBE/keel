@@ -193,21 +193,29 @@ impl MeshData {
         let mut out = Self::empty();
         for mesh in doc.meshes() {
             for primitive in mesh.primitives() {
+                if primitive.mode() != gltf::mesh::Mode::Triangles {
+                    return Err(format!(
+                        "unsupported glTF primitive mode {:?}; only Triangles are supported",
+                        primitive.mode()
+                    ));
+                }
                 let reader = primitive.reader(|b| Some(&buffers[b.index()]));
                 let Some(positions) = reader.read_positions() else {
                     continue;
                 };
                 let pos_vec: Vec<[f32; 3]> = positions.collect();
+                let vert_count = pos_vec.len();
                 let norm_vec: Vec<[f32; 3]> = reader
                     .read_normals()
                     .map(|n| n.collect())
-                    .unwrap_or_else(|| vec![[0.0, 1.0, 0.0]; pos_vec.len()]);
+                    .unwrap_or_else(|| vec![[0.0, 1.0, 0.0]; vert_count]);
                 let col_vec: Vec<[f32; 3]> = reader
                     .read_colors(0)
                     .map(|c| c.into_rgb_f32().collect())
-                    .unwrap_or_else(|| vec![fallback_color; pos_vec.len()]);
+                    .unwrap_or_else(|| vec![fallback_color; vert_count]);
 
-                let base = out.vertices.len() as u32;
+                let base = u32::try_from(out.vertices.len())
+                    .map_err(|_| "glTF vertex count exceeds u32::MAX".to_string())?;
                 for (i, &position) in pos_vec.iter().enumerate() {
                     out.vertices.push(Vertex {
                         position,
@@ -217,10 +225,25 @@ impl MeshData {
                     });
                 }
                 if let Some(indices) = reader.read_indices() {
-                    out.indices
-                        .extend(indices.into_u32().map(|idx| base + idx));
+                    for idx in indices.into_u32() {
+                        if (idx as usize) >= vert_count {
+                            return Err(format!(
+                                "glTF index {idx} out of range for primitive with {vert_count} vertices"
+                            ));
+                        }
+                        let shifted = base
+                            .checked_add(idx)
+                            .ok_or_else(|| "glTF index overflow".to_string())?;
+                        out.indices.push(shifted);
+                    }
                 } else {
-                    out.indices.extend(base..(base + pos_vec.len() as u32));
+                    let end = base
+                        .checked_add(
+                            u32::try_from(vert_count)
+                                .map_err(|_| "glTF vertex count exceeds u32::MAX".to_string())?,
+                        )
+                        .ok_or_else(|| "glTF index range overflow".to_string())?;
+                    out.indices.extend(base..end);
                 }
             }
         }
@@ -272,5 +295,60 @@ impl MeshData {
         m.push_octahedron(Vec3::new(-0.92, -0.15, -2.85), Vec3::new(0.24, 0.24, 1.25), glow_color, 1.0);
         m.push_octahedron(Vec3::new(0.92, -0.15, -2.85), Vec3::new(0.24, 0.24, 1.25), glow_color, 1.0);
         m
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_test_gltf(name: &str, bad_index: u32) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("keel-gltf-test-{name}"));
+        let _ = std::fs::create_dir_all(&dir);
+        let bin_path = dir.join("mesh.bin");
+        let gltf_path = dir.join("mesh.gltf");
+
+        // 3 vertices (36 bytes) + 3 u32 indices (12 bytes) = 48 bytes
+        let mut bin = Vec::new();
+        for f in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        for idx in [0u32, 1u32, bad_index] {
+            bin.extend_from_slice(&idx.to_le_bytes());
+        }
+        std::fs::write(&bin_path, &bin).unwrap();
+
+        let json = r#"{
+              "asset": {"version": "2.0"},
+              "buffers": [{"uri": "mesh.bin", "byteLength": 48}],
+              "bufferViews": [
+                {"buffer": 0, "byteOffset": 0, "byteLength": 36},
+                {"buffer": 0, "byteOffset": 36, "byteLength": 12}
+              ],
+              "accessors": [
+                {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0,0,0], "max": [1,1,0]},
+                {"bufferView": 1, "componentType": 5125, "count": 3, "type": "SCALAR"}
+              ],
+              "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "indices": 1}]}]
+            }"#;
+        std::fs::write(&gltf_path, json).unwrap();
+        gltf_path
+    }
+
+    #[test]
+    fn gltf_loader_rejects_out_of_range_and_overflow_indices() {
+        let p_oob = write_test_gltf("oob", 999);
+        assert!(MeshData::load_gltf(&p_oob, [1.0, 1.0, 1.0]).is_err());
+        let _ = std::fs::remove_dir_all(p_oob.parent().unwrap());
+
+        let p_max = write_test_gltf("u32max", u32::MAX);
+        assert!(MeshData::load_gltf(&p_max, [1.0, 1.0, 1.0]).is_err());
+        let _ = std::fs::remove_dir_all(p_max.parent().unwrap());
+
+        let p_ok = write_test_gltf("ok", 2);
+        let mesh = MeshData::load_gltf(&p_ok, [1.0, 1.0, 1.0]).unwrap();
+        assert_eq!(mesh.vertices.len(), 3);
+        assert_eq!(mesh.indices, vec![0, 1, 2]);
+        let _ = std::fs::remove_dir_all(p_ok.parent().unwrap());
     }
 }

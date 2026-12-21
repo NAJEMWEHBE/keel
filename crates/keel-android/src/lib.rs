@@ -3,6 +3,7 @@ use jni::sys::{jboolean, jint, jlong};
 use jni::JNIEnv;
 use keel_core::{SensorState, SkinPack};
 use keel_render::KeelSession;
+use std::sync::Mutex;
 
 #[cfg(target_os = "android")]
 mod android_surface {
@@ -176,11 +177,14 @@ impl AndroidAppHandle {
     }
 }
 
-unsafe fn handle_mut<'a>(handle: jlong) -> Option<&'a mut AndroidAppHandle> {
+fn with_handle<F: FnOnce(&mut AndroidAppHandle)>(handle: jlong, f: F) {
     if handle == 0 {
-        return None;
+        return;
     }
-    Some(unsafe { &mut *(handle as *mut AndroidAppHandle) })
+    let mutex = unsafe { &*(handle as *const Mutex<AndroidAppHandle>) };
+    if let Ok(mut guard) = mutex.lock() {
+        f(&mut guard);
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -198,11 +202,11 @@ pub extern "system" fn Java_dev_keel_android_KeelNative_nativeCreate(
             .ok()
             .map(|s| s.to_string_lossy().into_owned())
     };
-    let app = Box::new(AndroidAppHandle::new(
+    let app = Box::new(Mutex::new(AndroidAppHandle::new(
         width.max(1) as u32,
         height.max(1) as u32,
         json_opt.as_deref(),
-    ));
+    )));
     Box::into_raw(app) as jlong
 }
 
@@ -215,28 +219,27 @@ pub extern "system" fn Java_dev_keel_android_KeelNative_nativeSetSurface(
     width: jint,
     height: jint,
 ) {
-    let Some(app) = (unsafe { handle_mut(handle) }) else {
-        return;
-    };
-    app.width = width.max(1) as u32;
-    app.height = height.max(1) as u32;
-    #[cfg(target_os = "android")]
-    {
-        app.render_host = None;
-        if !surface.is_null() {
-            app.render_host = unsafe {
-                android_surface::AndroidRenderHost::create(
-                    env.get_raw(),
-                    surface.as_raw(),
-                    app.width,
-                    app.height,
-                    &app.session,
-                )
-            };
+    with_handle(handle, |app| {
+        app.width = width.max(1) as u32;
+        app.height = height.max(1) as u32;
+        #[cfg(target_os = "android")]
+        {
+            app.render_host = None;
+            if !surface.is_null() {
+                app.render_host = unsafe {
+                    android_surface::AndroidRenderHost::create(
+                        env.get_raw(),
+                        surface.as_raw(),
+                        app.width,
+                        app.height,
+                        &app.session,
+                    )
+                };
+            }
         }
-    }
-    #[cfg(not(target_os = "android"))]
-    let _ = (env, surface);
+        #[cfg(not(target_os = "android"))]
+        let _ = (&env, &surface);
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -245,15 +248,14 @@ pub extern "system" fn Java_dev_keel_android_KeelNative_nativeClearSurface(
     _class: JClass,
     handle: jlong,
 ) {
-    let Some(app) = (unsafe { handle_mut(handle) }) else {
-        return;
-    };
-    #[cfg(target_os = "android")]
-    {
-        app.render_host = None;
-    }
-    #[cfg(not(target_os = "android"))]
-    let _ = app;
+    with_handle(handle, |app| {
+        #[cfg(target_os = "android")]
+        {
+            app.render_host = None;
+        }
+        #[cfg(not(target_os = "android"))]
+        let _ = app;
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -263,14 +265,13 @@ pub extern "system" fn Java_dev_keel_android_KeelNative_nativeTickAndRender(
     handle: jlong,
     now_ms: jlong,
 ) {
-    let Some(app) = (unsafe { handle_mut(handle) }) else {
-        return;
-    };
-    app.session.tick(now_ms.max(0) as u64);
-    #[cfg(target_os = "android")]
-    if let Some(host) = &mut app.render_host {
-        host.render(&app.session);
-    }
+    with_handle(handle, |app| {
+        app.session.tick(now_ms.max(0) as u64);
+        #[cfg(target_os = "android")]
+        if let Some(host) = &mut app.render_host {
+            host.render(&app.session);
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -283,15 +284,14 @@ pub extern "system" fn Java_dev_keel_android_KeelNative_nativeOnCscPacket(
     last_crank_event_time_1024: jint,
     now_ms: jlong,
 ) {
-    let Some(app) = (unsafe { handle_mut(handle) }) else {
-        return;
-    };
-    app.session.on_csc_packet(
-        (flags & 0xFF) as u8,
-        (cumulative_crank_revs & 0xFFFF) as u16,
-        (last_crank_event_time_1024 & 0xFFFF) as u16,
-        now_ms.max(0) as u64,
-    );
+    with_handle(handle, |app| {
+        app.session.on_csc_packet(
+            (flags & 0xFF) as u8,
+            (cumulative_crank_revs & 0xFFFF) as u16,
+            (last_crank_event_time_1024 & 0xFFFF) as u16,
+            now_ms.max(0) as u64,
+        );
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -303,10 +303,9 @@ pub extern "system" fn Java_dev_keel_android_KeelNative_nativeOnButton(
     pressed: jboolean,
     _now_ms: jlong,
 ) {
-    let Some(app) = (unsafe { handle_mut(handle) }) else {
-        return;
-    };
-    app.session.on_button(button_code, pressed != 0);
+    with_handle(handle, |app| {
+        app.session.on_button(button_code, pressed != 0);
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -317,9 +316,6 @@ pub extern "system" fn Java_dev_keel_android_KeelNative_nativeOnSensorState(
     state_code: jint,
     sensor_name: JString,
 ) {
-    let Some(app) = (unsafe { handle_mut(handle) }) else {
-        return;
-    };
     let name = if sensor_name.is_null() {
         String::new()
     } else {
@@ -327,8 +323,10 @@ pub extern "system" fn Java_dev_keel_android_KeelNative_nativeOnSensorState(
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default()
     };
-    app.session
-        .on_sensor_state(SensorState::from_code(state_code), name);
+    with_handle(handle, |app| {
+        app.session
+            .on_sensor_state(SensorState::from_code(state_code), name);
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -339,7 +337,7 @@ pub extern "system" fn Java_dev_keel_android_KeelNative_nativeDestroy(
 ) {
     if handle != 0 {
         unsafe {
-            drop(Box::from_raw(handle as *mut AndroidAppHandle));
+            drop(Box::from_raw(handle as *mut Mutex<AndroidAppHandle>));
         }
     }
 }
