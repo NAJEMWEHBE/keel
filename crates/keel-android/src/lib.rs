@@ -127,7 +127,7 @@ mod android_surface {
             };
             surface.configure(&device, &config);
 
-            let renderer = KeelRenderer::new(device, queue, format, w, h, &session.world);
+            let renderer = KeelRenderer::antialiased(&adapter, device, queue, format, w, h, &session.world);
             Some(Self {
                 renderer,
                 surface,

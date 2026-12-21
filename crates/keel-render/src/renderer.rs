@@ -559,6 +559,8 @@ pub struct KeelRenderer {
     pixel_hud: Option<PixelHud>,
     meshes: Vec<GpuMesh>,
     depth_view: wgpu::TextureView,
+    edge_color: Option<wgpu::TextureView>,
+    samples: u32,
     width: u32,
     height: u32,
     format: wgpu::TextureFormat,
@@ -570,6 +572,17 @@ struct PixelHud {
     canvas: CairoHudCanvas,
 }
 
+fn edge_samples(color: wgpu::TextureFormatFeatureFlags, depth: wgpu::TextureFormatFeatureFlags) -> u32 {
+    use wgpu::TextureFormatFeatureFlags as Flags;
+    if color.contains(Flags::MULTISAMPLE_X4 | Flags::MULTISAMPLE_RESOLVE)
+        && depth.contains(Flags::MULTISAMPLE_X4)
+    {
+        4
+    } else {
+        1
+    }
+}
+
 impl KeelRenderer {
     pub fn new(
         device: wgpu::Device,
@@ -579,6 +592,36 @@ impl KeelRenderer {
         height: u32,
         world: &WorldScene,
     ) -> Self {
+        Self::with_samples(device, queue, format, width, height, world, 1)
+    }
+
+    /// Match color and depth sample counts. Keep presentation and HUD single-sampled.
+    pub fn antialiased(
+        adapter: &wgpu::Adapter,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+        world: &WorldScene,
+    ) -> Self {
+        let samples = edge_samples(
+            adapter.get_texture_format_features(format).flags,
+            adapter.get_texture_format_features(wgpu::TextureFormat::Depth24Plus).flags,
+        );
+        Self::with_samples(device, queue, format, width, height, world, samples)
+    }
+
+    fn with_samples(
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+        world: &WorldScene,
+        samples: u32,
+    ) -> Self {
+        let multisample = wgpu::MultisampleState { count: samples, ..Default::default() };
         let width = width.max(1);
         let height = height.max(1);
 
@@ -754,7 +797,7 @@ impl KeelRenderer {
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             }),
-            multisample: wgpu::MultisampleState::default(),
+            multisample,
             multiview: None,
             cache: None,
         });
@@ -798,7 +841,7 @@ impl KeelRenderer {
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             }),
-            multisample: wgpu::MultisampleState::default(),
+            multisample,
             multiview: None,
             cache: None,
         });
@@ -855,7 +898,7 @@ impl KeelRenderer {
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             }),
-            multisample: wgpu::MultisampleState::default(),
+            multisample,
             multiview: None,
             cache: None,
         });
@@ -934,7 +977,7 @@ impl KeelRenderer {
             mapped_at_creation: false,
         });
 
-        let depth_view = create_depth_view(&device, width, height);
+        let (depth_view, edge_color) = scene_targets(&device, width, height, format, samples);
 
         Self {
             device,
@@ -953,6 +996,8 @@ impl KeelRenderer {
             pixel_hud: None,
             meshes,
             depth_view,
+            edge_color,
+            samples,
             width,
             height,
             format,
@@ -977,7 +1022,7 @@ impl KeelRenderer {
         if w != self.width || h != self.height {
             self.width = w;
             self.height = h;
-            self.depth_view = create_depth_view(&self.device, w, h);
+            (self.depth_view, self.edge_color) = scene_targets(&self.device, w, h, self.format, self.samples);
             self.pixel_hud = None;
         }
     }
@@ -1097,8 +1142,8 @@ impl KeelRenderer {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("keel-3d-pbr-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target_view,
-                    resolve_target: None,
+                    view: self.edge_color.as_ref().unwrap_or(target_view),
+                    resolve_target: self.edge_color.as_ref().map(|_| target_view),
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
                             r: fog[0] as f64,
@@ -1106,7 +1151,8 @@ impl KeelRenderer {
                             b: fog[2] as f64,
                             a: 1.0,
                         }),
-                        store: wgpu::StoreOp::Store,
+                        // Only the resolved image survives the tile pass.
+                        store: if self.edge_color.is_some() { wgpu::StoreOp::Discard } else { wgpu::StoreOp::Store },
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -1123,6 +1169,23 @@ impl KeelRenderer {
 
             pass.set_pipeline(&self.pipeline_3d);
             pass.set_bind_group(0, &self.camera_bind_group, &[]);
+
+            // The opaque hull is in front of the corridor. Populate depth
+            // first so the GPU can reject hidden scenery before shading.
+            let inst_stride = std::mem::size_of::<InstanceRaw>() as u64;
+            for &mesh_id in &session.world.sub_mesh_ids {
+                draw_dynamic_mesh(&mut pass, &self.meshes, mesh_id, &self.dynamic_instance_buf, 0, inst_stride);
+            }
+            for (idx, rotor) in session.world.rotor_meshes.iter().take(6).enumerate() {
+                draw_dynamic_mesh(
+                    &mut pass,
+                    &self.meshes,
+                    rotor.mesh_id,
+                    &self.dynamic_instance_buf,
+                    2 + idx as u64,
+                    inst_stride,
+                );
+            }
 
             for mesh in &self.meshes {
                 if let Some((inst_buf, inst_count)) = &mesh.static_instances
@@ -1148,20 +1211,6 @@ impl KeelRenderer {
                 }
             }
 
-            let inst_stride = std::mem::size_of::<InstanceRaw>() as u64;
-            for &mesh_id in &session.world.sub_mesh_ids {
-                draw_dynamic_mesh(&mut pass, &self.meshes, mesh_id, &self.dynamic_instance_buf, 0, inst_stride);
-            }
-            for (idx, rotor) in session.world.rotor_meshes.iter().take(6).enumerate() {
-                draw_dynamic_mesh(
-                    &mut pass,
-                    &self.meshes,
-                    rotor.mesh_id,
-                    &self.dynamic_instance_buf,
-                    2 + idx as u64,
-                    inst_stride,
-                );
-            }
             // Translucent amber-cyan turbine halo rings, added over the opaque scene.
             if boost_active {
                 pass.set_pipeline(&self.pipeline_glow);
@@ -1646,18 +1695,21 @@ fn create_hud_texture(
     (tex, bg)
 }
 
-fn create_depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
-    let tex = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("keel-depth"),
+fn scene_targets(
+    device: &wgpu::Device, width: u32, height: u32, format: wgpu::TextureFormat, samples: u32,
+) -> (wgpu::TextureView, Option<wgpu::TextureView>) {
+    let attachment = |label, fmt| device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
         size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
         mip_level_count: 1,
-        sample_count: 1,
+        sample_count: samples,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Depth24Plus,
+        format: fmt,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
-    });
-    tex.create_view(&wgpu::TextureViewDescriptor::default())
+    }).create_view(&wgpu::TextureViewDescriptor::default());
+    (attachment("keel-depth", wgpu::TextureFormat::Depth24Plus),
+     (samples > 1).then(|| attachment("keel-edges", format)))
 }
 
 fn lerp_rgb(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
@@ -1672,6 +1724,17 @@ fn lerp_rgb(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edge_sampling_requires_both_attachments_and_resolve() {
+        use wgpu::TextureFormatFeatureFlags as Flags;
+        let depth = Flags::MULTISAMPLE_X4;
+        let color = depth | Flags::MULTISAMPLE_RESOLVE;
+        assert_eq!(edge_samples(color, depth), 4);
+        assert_eq!(edge_samples(color, Flags::empty()), 1);
+        assert_eq!(edge_samples(depth, depth), 1);
+        assert_eq!(edge_samples(Flags::MULTISAMPLE_RESOLVE, depth), 1);
+    }
 
     #[test]
     fn corridor_skips_distant_geometry_but_preserves_seams() {
