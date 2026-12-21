@@ -302,7 +302,7 @@ impl MeshData {
 mod tests {
     use super::*;
 
-    fn write_test_gltf(name: &str, bad_index: u32) -> std::path::PathBuf {
+    fn write_test_gltf(name: &str, bad_index: u32, mode: u32) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("keel-gltf-test-{name}"));
         let _ = std::fs::create_dir_all(&dir);
         let bin_path = dir.join("mesh.bin");
@@ -318,34 +318,40 @@ mod tests {
         }
         std::fs::write(&bin_path, &bin).unwrap();
 
-        let json = r#"{
-              "asset": {"version": "2.0"},
-              "buffers": [{"uri": "mesh.bin", "byteLength": 48}],
+        let json = format!(
+            r#"{{
+              "asset": {{"version": "2.0"}},
+              "buffers": [{{"uri": "mesh.bin", "byteLength": 48}}],
               "bufferViews": [
-                {"buffer": 0, "byteOffset": 0, "byteLength": 36},
-                {"buffer": 0, "byteOffset": 36, "byteLength": 12}
+                {{"buffer": 0, "byteOffset": 0, "byteLength": 36}},
+                {{"buffer": 0, "byteOffset": 36, "byteLength": 12}}
               ],
               "accessors": [
-                {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0,0,0], "max": [1,1,0]},
-                {"bufferView": 1, "componentType": 5125, "count": 3, "type": "SCALAR"}
+                {{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0,0,0], "max": [1,1,0]}},
+                {{"bufferView": 1, "componentType": 5125, "count": 3, "type": "SCALAR"}}
               ],
-              "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "indices": 1}]}]
-            }"#;
+              "meshes": [{{"primitives": [{{"attributes": {{"POSITION": 0}}, "indices": 1, "mode": {mode}}}]}}]
+            }}"#
+        );
         std::fs::write(&gltf_path, json).unwrap();
         gltf_path
     }
 
     #[test]
-    fn gltf_loader_rejects_out_of_range_and_overflow_indices() {
-        let p_oob = write_test_gltf("oob", 999);
+    fn gltf_loader_rejects_out_of_range_overflow_and_non_triangle_modes() {
+        let p_oob = write_test_gltf("oob", 999, 4);
         assert!(MeshData::load_gltf(&p_oob, [1.0, 1.0, 1.0]).is_err());
         let _ = std::fs::remove_dir_all(p_oob.parent().unwrap());
 
-        let p_max = write_test_gltf("u32max", u32::MAX);
+        let p_max = write_test_gltf("u32max", u32::MAX, 4);
         assert!(MeshData::load_gltf(&p_max, [1.0, 1.0, 1.0]).is_err());
         let _ = std::fs::remove_dir_all(p_max.parent().unwrap());
 
-        let p_ok = write_test_gltf("ok", 2);
+        let p_lines = write_test_gltf("lines", 2, 1);
+        assert!(MeshData::load_gltf(&p_lines, [1.0, 1.0, 1.0]).is_err());
+        let _ = std::fs::remove_dir_all(p_lines.parent().unwrap());
+
+        let p_ok = write_test_gltf("ok", 2, 4);
         let mesh = MeshData::load_gltf(&p_ok, [1.0, 1.0, 1.0]).unwrap();
         assert_eq!(mesh.vertices.len(), 3);
         assert_eq!(mesh.indices, vec![0, 1, 2]);
