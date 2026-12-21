@@ -1,0 +1,38 @@
+-- AnTT models of the two keel brain records.
+-- Every u64 field of rattle/src/lib.rt is a natural number here, so the
+-- contracts state the rules with no overflow: a + b in a contract is exact.
+from Prim.Native.Nat use ℕ, ◌-◌, ◌+◌, ◌<◌, ◌≤◌
+from std.Bool use Bool, true, false, cond
+from std.Path use ◌≡◌
+
+-- RideEngine: state 0 Attract, 1 WakeWait, 2 Countdown, 3 Ride, 4 Finish.
+-- Invariants the contracts carry from old to new on every mutating call:
+--   boosts_used ≤ max_boosts
+--   boost_charge ≤ 1000
+--   boost_active_ms ≤ 3000
+--   distance_mm ≤ track_length_mm
+--   state ≤ 4
+pub record RideEngine : Type 0 where
+  pub state : ℕ
+  pub track_length_mm : ℕ
+  pub distance_mm : ℕ
+  pub elapsed_ms : ℕ
+  pub speed_mms : ℕ
+  pub boost_charge : ℕ
+  pub boost_active_ms : ℕ
+  pub boosts_used : ℕ
+  pub max_boosts : ℕ
+  pub idle_ms : ℕ
+  pub next_player_id : ℕ
+  pub best_time_ms : ℕ
+  pub completed_rides : ℕ
+
+-- PrizeSlot invariants carried from old to new on every mutating call:
+--   stock ≤ start_stock
+--   has_cap → won_today ≤ day_limit
+pub record PrizeSlot : Type 0 where
+  pub stock : ℕ
+  pub start_stock : ℕ
+  pub has_cap : Bool
+  pub day_limit : ℕ
+  pub won_today : ℕ

@@ -1,0 +1,80 @@
+#![dialect(Rust)]
+use keelproof::*;
+
+// Line oracle for the keel brain. One command per stdin line, exactly one
+// reply line per command. See ../../PROTOCOL.md for the full grammar.
+//
+// Reply: <TAG> <result> <state> <track> <distance> <elapsed> <speed> <charge>
+//        <boost_active> <boosts_used> <max_boosts> <idle> <next_player> <best>
+//        <completed> <stocked> <stock> <start_stock> <has_cap> <day_limit> <won_today>
+// A malformed line (unknown command or wrong argument count) replies ERR.
+fn line() -> String {
+    let mut s = String::new();
+    std::io::stdin().read_line(&mut s).unwrap();
+    s
+}
+fn num(s: &str) -> u64 { s.parse::<u64>().unwrap() }
+fn bit(b: bool) -> u64 { if b { 1 } else { 0 } }
+fn show(tag: &str, r: u64, e: &RideEngine, p: &PrizeSlot, stocked: bool) {
+    println!(
+        "{} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
+        tag, r, e.state, e.track_length_mm, e.distance_mm, e.elapsed_ms, e.speed_mms, e.boost_charge,
+        e.boost_active_ms, e.boosts_used, e.max_boosts, e.idle_ms, e.next_player_id, e.best_time_ms,
+        e.completed_rides, bit(stocked), p.stock, p.start_stock, bit(p.has_cap), p.day_limit, p.won_today
+    );
+}
+fn main() {
+    let mut e = new_ride(1200000, 2);
+    let mut p = new_prize(0, false, 0);
+    let mut stocked = false;
+    loop {
+        let input = line();
+        if input.is_empty() { break; }
+        let a: Vec<&str> = input.split_whitespace().collect();
+        if a.is_empty() { continue; }
+        let cmd = a[0];
+        if cmd == "INIT" && a.len() == 7 {
+            let track = num(a[1]);
+            let boosts = num(a[2]);
+            let st = num(a[3]);
+            let stock = num(a[4]);
+            let cap = num(a[5]);
+            let limit = num(a[6]);
+            let ok = valid_init(track, boosts, st, stock, cap, limit);
+            if ok {
+                e = new_ride(track, boosts);
+                p = new_prize(stock, cap == 1, limit);
+                stocked = st == 1;
+            }
+            show("INIT", bit(ok), &e, &p, stocked);
+        } else if cmd == "START" && a.len() == 2 {
+            let ok = e.start(num(a[1]) != 0);
+            show("START", bit(ok), &e, &p, stocked);
+        } else if cmd == "BEGIN_RIDE" && a.len() == 1 {
+            let ok = e.begin_ride();
+            show("BEGIN", bit(ok), &e, &p, stocked);
+        } else if cmd == "TICK" && a.len() == 3 {
+            let code = e.step_tick(num(a[1]), num(a[2]));
+            show("TICK", code, &e, &p, stocked);
+        } else if cmd == "BOOST" && a.len() == 1 {
+            let ok = e.try_boost();
+            show("BOOST", bit(ok), &e, &p, stocked);
+        } else if cmd == "RESET" && a.len() == 1 {
+            e.reset();
+            show("RESET", 1, &e, &p, stocked);
+        } else if cmd == "AWARD" && a.len() == 1 {
+            let ok = p.try_award(stocked);
+            show("AWARD", bit(ok), &e, &p, stocked);
+        } else if cmd == "ROLLOVER" && a.len() == 1 {
+            p.day_rollover();
+            show("ROLLOVER", 1, &e, &p, stocked);
+        } else if cmd == "REFILL" && a.len() == 1 {
+            p.refill_stock();
+            show("REFILL", 1, &e, &p, stocked);
+        } else if cmd == "STATE" && a.len() == 1 {
+            show("STATE", 1, &e, &p, stocked);
+        } else {
+            println!("ERR");
+        }
+    }
+}

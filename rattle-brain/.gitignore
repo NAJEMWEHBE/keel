@@ -1,0 +1,5 @@
+# Build products of the mirror check: never committed.
+trace-100k.txt
+rattle-out-*.txt
+reference-out-*.txt
+verdict-*
