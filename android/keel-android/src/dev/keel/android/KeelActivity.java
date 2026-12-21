@@ -1,0 +1,170 @@
+package dev.keel.android;
+
+import android.app.Activity;
+import android.content.pm.PackageManager;
+import android.os.*;
+import android.view.*;
+import java.io.*;
+import java.util.HashSet;
+import java.util.Set;
+
+public final class KeelActivity extends Activity implements SurfaceHolder.Callback,
+        Choreographer.FrameCallback, BleCadenceClient.Listener {
+    private long handle;
+    private boolean resumed, attached;
+    private String skin;
+    private BleCadenceClient ble;
+    private volatile RattleOracle oracle;
+    private ButtonMapper buttons = new ButtonMapper();
+    private final Set<Integer> pressed = new HashSet<>();
+
+    private String asset(String path, String fallback) {
+        try (InputStream in = getAssets().open(path)) {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] block = new byte[4096];
+            int n;
+            while ((n = in.read(block)) != -1) out.write(block, 0, n);
+            return out.toString("UTF-8").trim();
+        } catch (IOException missing) {
+            return fallback;
+        }
+    }
+
+    @Override protected void onCreate(Bundle saved) {
+        super.onCreate(saved);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        skin = asset("skin.json", "{}");
+        ble = new BleCadenceClient(this, this);
+        SurfaceView view = new SurfaceView(this);
+        view.getHolder().addCallback(this);
+        view.setOnClickListener(v -> pulse(ButtonMapper.OK_BOOST));
+        view.setOnTouchListener((v, event) -> {
+            if (event.getActionMasked() == MotionEvent.ACTION_UP) {
+                float edge = 64 * getResources().getDisplayMetrics().density;
+                if (event.getX() >= 0 && event.getY() >= 0 && event.getX() < edge && event.getY() < edge) {
+                    if (buttons.cornerTap(now())) pulse(ButtonMapper.STAFF_MENU);
+                } else v.performClick();
+            }
+            return true;
+        });
+        setContentView(view);
+        new Thread(() -> {
+            RattleOracle candidate = new RattleOracle(new File(getApplicationInfo().nativeLibraryDir),
+                    asset("qemu.sha256", ""), asset("oracle.sha256", ""));
+            if (candidate.verify()) oracle = candidate;
+        }, "oracle-init").start();
+        for (String permission : BleCadenceClient.permissions()) {
+            if (checkSelfPermission(permission) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(BleCadenceClient.permissions(), 1);
+                break;
+            }
+        }
+    }
+
+    @Override public void onWindowFocusChanged(boolean focus) {
+        super.onWindowFocusChanged(focus);
+        if (!focus) {
+            releaseKeys();
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= 30) {
+            WindowInsetsController bars = getWindow().getInsetsController();
+            if (bars != null) {
+                bars.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                bars.hide(WindowInsets.Type.systemBars());
+            }
+        } else {
+            getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_FULLSCREEN
+                    | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+        }
+    }
+
+    private static long now() { return SystemClock.elapsedRealtime(); }
+
+    @Override public void surfaceCreated(SurfaceHolder holder) {}
+
+    @Override public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
+        if (width <= 0 || height <= 0) return;
+        if (handle == 0) handle = KeelNative.nativeCreate(width, height, skin);
+        if (handle == 0) return;
+        if (attached) KeelNative.nativeClearSurface(handle);
+        KeelNative.nativeSetSurface(handle, holder.getSurface(), width, height);
+        attached = true;
+        if (resumed) ble.start();
+    }
+
+    @Override public void surfaceDestroyed(SurfaceHolder holder) {
+        if (attached) KeelNative.nativeClearSurface(handle);
+        attached = false;
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        resumed = true;
+        if (attached) ble.start();
+        Choreographer.getInstance().postFrameCallback(this);
+    }
+
+    @Override protected void onPause() {
+        resumed = false;
+        Choreographer.getInstance().removeFrameCallback(this);
+        releaseKeys();
+        ble.stop();
+        super.onPause();
+    }
+
+    @Override protected void onDestroy() {
+        ble.stop();
+        if (attached) KeelNative.nativeClearSurface(handle);
+        attached = false;
+        if (handle != 0) KeelNative.nativeDestroy(handle);
+        handle = 0;
+        super.onDestroy();
+    }
+
+    @Override public void doFrame(long frameTimeNanos) {
+        if (!resumed) return;
+        if (attached) {
+            if (buttons.poll(now())) pulse(ButtonMapper.STAFF_MENU);
+            KeelNative.nativeTickAndRender(handle, now());
+        }
+        Choreographer.getInstance().postFrameCallback(this);
+    }
+
+    @Override public void packet(CscPacketParser.Packet p) {
+        if (handle != 0) KeelNative.nativeOnCscPacket(handle, p.flags, p.revs, p.time, now());
+    }
+
+    @Override public void state(int code, String name) {
+        if (handle != 0) KeelNative.nativeOnSensorState(handle, code, name);
+    }
+
+    public void forgetPairedSensor() { runOnUiThread(ble::forgetPairedSensor); }
+
+    private void pulse(int code) {
+        if (handle == 0 || pressed.contains(code)) return;
+        KeelNative.nativeOnButton(handle, code, true, now());
+        KeelNative.nativeOnButton(handle, code, false, now());
+    }
+
+    private void releaseKeys() {
+        if (handle != 0) {
+            for (int code : pressed) KeelNative.nativeOnButton(handle, code, false, now());
+        }
+        pressed.clear();
+        buttons = new ButtonMapper();
+    }
+
+    @Override public boolean dispatchKeyEvent(KeyEvent event) {
+        int code = ButtonMapper.map(event.getKeyCode());
+        if (code == 0 || handle == 0) return super.dispatchKeyEvent(event);
+        boolean down = event.getAction() == KeyEvent.ACTION_DOWN;
+        if (!down && event.getAction() != KeyEvent.ACTION_UP) return false;
+        if (down ? pressed.add(code) : pressed.remove(code)) {
+            long time = now();
+            buttons.key(code, down, time);
+            KeelNative.nativeOnButton(handle, code, down, time);
+        }
+        return true;
+    }
+}
