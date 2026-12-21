@@ -226,7 +226,9 @@ impl MeshData {
             let Some(mesh) = meshes_all.get(mesh_idx) else {
                 continue;
             };
-            let normal_mat = glam::Mat3::from_mat4(world_mat).inverse().transpose();
+            let linear_mat = glam::Mat3::from_mat4(world_mat);
+            let mirrored = linear_mat.determinant() < 0.0;
+            let normal_mat = linear_mat.inverse().transpose();
 
             for primitive in mesh.primitives() {
                 if primitive.mode() != gltf::mesh::Mode::Triangles {
@@ -271,6 +273,12 @@ impl MeshData {
                     indices.extend(0..count_u32);
                 }
 
+                if mirrored {
+                    for tri in indices.as_chunks_mut::<3>().0 {
+                        tri.swap(1, 2);
+                    }
+                }
+
                 let mut vertices = Vec::with_capacity(vert_count);
                 for (i, &pos) in pos_vec.iter().enumerate() {
                     let p = world_mat.transform_point3(Vec3::from_array(pos));
@@ -279,10 +287,12 @@ impl MeshData {
                     let n = if n.length_squared() < 1e-6 { Vec3::Y } else { n };
                     let tangent = if let Some(ref ts) = tang_vec {
                         let raw = ts.get(i).copied().unwrap_or([1.0, 0.0, 0.0, 1.0]);
-                        let t_dir = (normal_mat * Vec3::new(raw[0], raw[1], raw[2])).normalize_or_zero();
+                        // Transform tangents by linear model matrix (not inverse-transpose normal_mat).
+                        let t_dir = (linear_mat * Vec3::new(raw[0], raw[1], raw[2])).normalize_or_zero();
                         let ortho = (t_dir - n * n.dot(t_dir)).normalize_or_zero();
+                        let handed = if mirrored { -raw[3] } else { raw[3] };
                         if ortho.length_squared() > 1e-5 {
-                            [ortho.x, ortho.y, ortho.z, raw[3]]
+                            [ortho.x, ortho.y, ortho.z, handed]
                         } else {
                             default_tangent(n)
                         }
@@ -414,8 +424,25 @@ impl MeshData {
 
     pub fn build_turbo_plume(glow_color: [f32; 3]) -> Self {
         let mut m = Self::empty();
-        m.push_octahedron(Vec3::new(-0.98, -0.10, -2.95), Vec3::new(0.20, 0.20, 1.35), glow_color, 1.0);
-        m.push_octahedron(Vec3::new(0.98, -0.10, -2.95), Vec3::new(0.20, 0.20, 1.35), glow_color, 1.0);
+        // Sleek concentric turbine core plasma rings tucked neatly inside both rear ducts
+        let segs = 16usize;
+        for duct_x in [-1.05f32, 1.05f32] {
+            let cy = -0.10f32;
+            let z_front = -1.92f32;
+            let z_back = -2.42f32;
+            let r_front = 0.28f32;
+            let r_back = 0.14f32;
+            for s in 0..segs {
+                let a0 = (s as f32 / segs as f32) * std::f32::consts::TAU;
+                let a1 = ((s + 1) as f32 / segs as f32) * std::f32::consts::TAU;
+                let p00 = Vec3::new(duct_x + a0.cos() * r_front, cy + a0.sin() * r_front, z_front);
+                let p10 = Vec3::new(duct_x + a1.cos() * r_front, cy + a1.sin() * r_front, z_front);
+                let p11 = Vec3::new(duct_x + a1.cos() * r_back, cy + a1.sin() * r_back, z_back);
+                let p01 = Vec3::new(duct_x + a0.cos() * r_back, cy + a0.sin() * r_back, z_back);
+                m.push_tri(p00, p10, p11, glow_color, 1.0);
+                m.push_tri(p00, p11, p01, glow_color, 1.0);
+            }
+        }
         m
     }
 }
@@ -476,7 +503,8 @@ fn default_tangent(n: Vec3) -> [f32; 4] {
 }
 
 fn compute_mesh_tangents(vertices: &mut [Vertex], indices: &[u32]) {
-    let mut accum = vec![Vec3::ZERO; vertices.len()];
+    let mut accum_t = vec![Vec3::ZERO; vertices.len()];
+    let mut accum_b = vec![Vec3::ZERO; vertices.len()];
     for tri in indices.as_chunks::<3>().0 {
         let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
         let p0 = Vec3::from_array(vertices[i0].position);
@@ -493,16 +521,21 @@ fn compute_mesh_tangents(vertices: &mut [Vertex], indices: &[u32]) {
         if det.abs() > 1e-6 {
             let inv = 1.0 / det;
             let t = (e1 * duv2.y - e2 * duv1.y) * inv;
-            accum[i0] += t;
-            accum[i1] += t;
-            accum[i2] += t;
+            let b = (e2 * duv1.x - e1 * duv2.x) * inv;
+            accum_t[i0] += t;
+            accum_t[i1] += t;
+            accum_t[i2] += t;
+            accum_b[i0] += b;
+            accum_b[i1] += b;
+            accum_b[i2] += b;
         }
     }
-    for (v, t) in vertices.iter_mut().zip(accum) {
+    for ((v, t), b) in vertices.iter_mut().zip(accum_t).zip(accum_b) {
         let n = Vec3::from_array(v.normal);
         let ortho = (t - n * n.dot(t)).normalize_or_zero();
         if ortho.length_squared() > 1e-5 {
-            v.tangent = Vec4::new(ortho.x, ortho.y, ortho.z, 1.0).to_array();
+            let w = if n.cross(ortho).dot(b) < 0.0 { -1.0 } else { 1.0 };
+            v.tangent = Vec4::new(ortho.x, ortho.y, ortho.z, w).to_array();
         } else {
             v.tangent = default_tangent(n);
         }
@@ -566,5 +599,83 @@ mod tests {
         assert_eq!(mesh.vertices.len(), 3);
         assert_eq!(mesh.indices, vec![0, 1, 2]);
         let _ = std::fs::remove_dir_all(p_ok.parent().unwrap());
+    }
+
+    #[test]
+    fn gltf_pbr_fixes_mirrored_winding_nonuniform_tangents_and_uv_handedness() {
+        let dir = std::env::temp_dir().join("keel-gltf-pbr-xform-test");
+        let _ = std::fs::create_dir_all(&dir);
+        let bin_path = dir.join("tri.bin");
+        let gltf_path = dir.join("tri.gltf");
+
+        // 3 positions + 3 normals (+Z) + 3 uvs (mirrored V) + 3 tangents (+X/+Y diag) + 3 indices
+        let mut bin = Vec::new();
+        for f in [
+            0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, // pos (36 B)
+            0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0,    // norm (36 B)
+            0.0, 1.0, 1.0, 1.0, 0.0, 0.0,                   // mirrored UV (24 B, v flips)
+            0.70710677, 0.70710677, 0.0, 1.0,               // tangent 0
+            0.70710677, 0.70710677, 0.0, 1.0,               // tangent 1
+            0.70710677, 0.70710677, 0.0, 1.0,               // tangent 2 (48 B)
+        ] {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        for idx in [0u32, 1, 2] {
+            bin.extend_from_slice(&idx.to_le_bytes());
+        }
+        std::fs::write(&bin_path, &bin).unwrap();
+
+        let json = r#"{
+          "asset": {"version": "2.0"},
+          "scene": 0,
+          "scenes": [{"nodes": [0, 1, 2]}],
+          "nodes": [
+            {"mesh": 0, "scale": [-1.0, 1.0, 1.0]},
+            {"mesh": 1, "scale": [2.0, 1.0, 1.0]},
+            {"mesh": 0}
+          ],
+          "buffers": [{"uri": "tri.bin", "byteLength": 156}],
+          "bufferViews": [
+            {"buffer": 0, "byteOffset": 0, "byteLength": 36},
+            {"buffer": 0, "byteOffset": 36, "byteLength": 36},
+            {"buffer": 0, "byteOffset": 72, "byteLength": 24},
+            {"buffer": 0, "byteOffset": 96, "byteLength": 48},
+            {"buffer": 0, "byteOffset": 144, "byteLength": 12}
+          ],
+          "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0,0,0], "max": [1,1,0]},
+            {"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3"},
+            {"bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC2"},
+            {"bufferView": 3, "componentType": 5126, "count": 3, "type": "VEC4"},
+            {"bufferView": 4, "componentType": 5125, "count": 3, "type": "SCALAR"}
+          ],
+          "meshes": [
+            {"primitives": [{"attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2}, "indices": 4}]},
+            {"primitives": [{"attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2, "TANGENT": 3}, "indices": 4}]}
+          ]
+        }"#;
+        std::fs::write(&gltf_path, json).unwrap();
+
+        let prims = MeshData::load_gltf_pbr(&gltf_path).unwrap();
+        assert_eq!(prims.len(), 3);
+
+        // Node 0: mirrored [-1,1,1] -> winding flipped so geometric normal agrees with stored +Z normal
+        let m0 = &prims[0].mesh;
+        let a = Vec3::from_array(m0.vertices[m0.indices[0] as usize].position);
+        let b = Vec3::from_array(m0.vertices[m0.indices[1] as usize].position);
+        let c = Vec3::from_array(m0.vertices[m0.indices[2] as usize].position);
+        let face_n = (b - a).cross(c - a).normalize();
+        let vert_n = Vec3::from_array(m0.vertices[0].normal);
+        assert!(face_n.dot(vert_n) > 0.99, "mirrored winding must match vertex normal");
+
+        // Node 1: non-uniform scale [2,1,1] -> supplied tangent (0.707,0.707,0) scales to (0.8944,0.4472,0)
+        let t1 = prims[1].mesh.vertices[0].tangent;
+        assert!((t1[0] - 0.8944272).abs() < 1e-3 && (t1[1] - 0.4472136).abs() < 1e-3);
+
+        // Node 2: mirrored V UV -> computed tangent handedness must be -1.0
+        let t2 = prims[2].mesh.vertices[0].tangent;
+        assert_eq!(t2[3], -1.0, "mirrored UV must yield negative handedness");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

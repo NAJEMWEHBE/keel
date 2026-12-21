@@ -10,4 +10,4 @@ pub use csc::{CadenceTracker, CscFeature, CscMeasurement};
 pub use mesh::{MeshData, PbrMaterialData, PbrPrimitiveMesh, TextureData, Vertex};
 pub use skin::{Language, PrizeTierConfig, SkinPack, ZoneCopy};
 pub use spline::{SplineFrame, SplineTrack};
-pub use world::{SceneInstance, WorldScene};
+pub use world::{RotorMeshRef, SceneInstance, WorldScene};

@@ -1,7 +1,8 @@
-use cosmic_text::{Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache, Weight};
+use cosmic_text::{fontdb, Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache, Weight};
 use keel_core::{Language, RideState, SensorState};
 
-const CAIRO_FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/Cairo.ttf");
+const CAIRO_BOLD_BYTES: &[u8] = include_bytes!("../assets/fonts/Cairo-Bold.ttf");
+const CAIRO_BLACK_BYTES: &[u8] = include_bytes!("../assets/fonts/Cairo-Black.ttf");
 
 /// Snapshot of HUD values used to skip redundant CPU re-rasterization between identical frames.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,7 +30,8 @@ pub struct HudSnapshot {
     pub prize_left: u64,
 }
 
-/// Native-resolution Cairo Arabic RTL + English HUD compositor using `cosmic-text`.
+/// Native-resolution Cairo Arabic RTL + English HUD compositor using static embedded Cairo Bold/Black.
+/// Uses fast scanline fills and dirty-band clearing so 2160x3840 updates complete in a few milliseconds.
 pub struct CairoHudCanvas {
     font_system: FontSystem,
     swash_cache: SwashCache,
@@ -41,8 +43,11 @@ pub struct CairoHudCanvas {
 
 impl CairoHudCanvas {
     pub fn new(width: u32, height: u32) -> Self {
-        let mut font_system = FontSystem::new();
-        font_system.db_mut().load_font_data(CAIRO_FONT_BYTES.to_vec());
+        // Load ONLY our embedded static Cairo Bold + Cairo Black fonts (zero system fallback drift!).
+        let mut db = fontdb::Database::new();
+        db.load_font_data(CAIRO_BOLD_BYTES.to_vec());
+        db.load_font_data(CAIRO_BLACK_BYTES.to_vec());
+        let font_system = FontSystem::new_with_locale_and_db("en-US".into(), db);
         let w = width.max(1);
         let h = height.max(1);
         Self {
@@ -72,38 +77,64 @@ impl CairoHudCanvas {
         if self.last_snapshot.as_ref() == Some(snap) {
             return None;
         }
+        let full_clear_needed = match &self.last_snapshot {
+            Some(prev) => {
+                prev.width != snap.width
+                    || prev.height != snap.height
+                    || prev.state != snap.state
+                    || prev.staff_open != snap.staff_open
+                    || prev.language != snap.language
+                    || snap.state != RideState::Ride
+                    || snap.staff_open
+            }
+            None => true,
+        };
         self.resize(snap.width, snap.height);
-        self.pixels.fill(0);
 
         let w = self.width as f32;
         let h = self.height as f32;
-        // Scale proportionally to Astra's 2160x3840 native spec (120px safe margins, 144px numerals, 48px labels)
         let s = (w / 2160.0).min(h / 3840.0).max(0.18);
         let margin_x = (120.0 * s).round() as i32;
-        let margin_y = (120.0 * s).round() as i32;
+        let margin_y = (110.0 * s).round() as i32;
         let is_rtl = snap.language == Language::Ar;
 
-        // Subtle atmospheric top & bottom edge scrims leaving the central 75% completely open
-        self.fill_vertical_gradient(0, (h * 0.16) as i32, [4, 10, 18, 175], [4, 10, 18, 0]);
-        self.fill_vertical_gradient((h * 0.85) as i32, h as i32, [4, 10, 18, 0], [4, 10, 18, 195]);
+        let top_band_end = ((h * 0.16) as i32).min(self.height as i32);
+        let bot_band_start = ((h * 0.85) as i32).max(0);
 
-        // Fine silver architectural rule across the top safe margin
-        let rule_y = margin_y + (205.0 * s) as i32;
-        self.fill_rect(
+        if full_clear_needed {
+            self.pixels.fill(0);
+        } else {
+            // Active ride fast path: only zero the compact top and bottom HUD bands (middle 69% untouched!)
+            self.clear_rows(0, top_band_end);
+            self.clear_rows(bot_band_start, self.height as i32);
+        }
+
+        // Fast scanline edge scrims (direct row copy — zero per-pixel division!)
+        self.fill_vertical_gradient_fast(0, top_band_end, [4, 10, 18, 178], [4, 10, 18, 0]);
+        self.fill_vertical_gradient_fast(bot_band_start, self.height as i32, [4, 10, 18, 0], [4, 10, 18, 200]);
+
+        // Generous breathing room between 132px numerals and the architectural progress rule
+        let rule_y = margin_y + (236.0 * s) as i32;
+        let track_w = (self.width as i32 - margin_x * 2).max(16);
+        self.fill_rect_fast(
             margin_x,
             rule_y,
-            self.width as i32 - margin_x * 2,
+            track_w,
             (3.0 * s).max(1.0) as i32,
-            [185, 215, 232, 70],
+            [185, 215, 232, 72],
         );
-        // Active dive progress fill along the architectural rule
-        let prog_w = ((self.width as i32 - margin_x * 2) as f32 * (snap.progress_milli as f32 / 1000.0)) as i32;
+        let prog_w = (track_w as f32 * (snap.progress_milli as f32 / 1000.0)) as i32;
         let rail_col = if snap.boost_active {
             [248, 176, 54, 245]
         } else {
             [115, 218, 242, 235]
         };
-        self.fill_rect(margin_x, rule_y, prog_w.max(2), (5.0 * s).max(2.0) as i32, rail_col);
+        let prog_x = if is_rtl {
+            margin_x + track_w - prog_w.max(2)
+        } else {
+            margin_x
+        };
+        self.fill_rect_fast(prog_x, rule_y, prog_w.max(2), (5.0 * s).max(2.0) as i32, rail_col);
 
         let (speed_lbl, depth_lbl, boost_lbl, unit_kmh, unit_m) = if is_rtl {
             ("السرعة", "العمق", "الدفع", "كم/س", "م")
@@ -112,13 +143,12 @@ impl CairoHudCanvas {
         };
 
         let label_size = (46.0 * s).max(11.0);
-        let num_size = (132.0 * s).max(26.0);
-        let unit_size = (40.0 * s).max(10.0);
-        let col_label = [148, 190, 214, 220];
+        let num_size = (128.0 * s).max(26.0);
+        let unit_size = (38.0 * s).max(10.0);
+        let col_label = [148, 190, 214, 225];
         let col_white = [242, 248, 252, 255];
         let col_amber = [248, 178, 56, 255];
 
-        // Upper mirrored telemetry corners: Speed on leading edge, Depth on trailing edge
         let speed_text = format!("\u{2066}{:02}\u{2069} {unit_kmh}", snap.kmh);
         let depth_text = format!("\u{2066}{:04}\u{2069} {unit_m}", snap.depth_m);
 
@@ -132,7 +162,6 @@ impl CairoHudCanvas {
             (left_x, right_x, false, true)
         };
 
-        // Speed block
         self.draw_text(
             speed_lbl,
             speed_x,
@@ -146,7 +175,7 @@ impl CairoHudCanvas {
         self.draw_text(
             &speed_text,
             speed_x,
-            margin_y + (50.0 * s) as i32,
+            margin_y + (52.0 * s) as i32,
             block_w,
             num_size,
             Weight::BLACK,
@@ -154,7 +183,6 @@ impl CairoHudCanvas {
             speed_right_align,
         );
 
-        // Depth block
         self.draw_text(
             depth_lbl,
             depth_x,
@@ -168,7 +196,7 @@ impl CairoHudCanvas {
         self.draw_text(
             &depth_text,
             depth_x,
-            margin_y + (50.0 * s) as i32,
+            margin_y + (52.0 * s) as i32,
             block_w,
             num_size,
             Weight::BLACK,
@@ -176,36 +204,36 @@ impl CairoHudCanvas {
             depth_right_align,
         );
 
-        // Zone subtitle & brand subtly tucked below the top rule
+        // Zone subtitle & brand below the progress rule
         let sub_y = rule_y + (18.0 * s) as i32;
         self.draw_text(
             &snap.zone_label,
-            left_x,
+            if is_rtl { right_x } else { left_x },
             sub_y,
             block_w,
             unit_size,
             Weight::BOLD,
             [210, 232, 245, 225],
-            false,
+            is_rtl,
         );
         self.draw_text(
             &snap.brand,
-            right_x,
+            if is_rtl { left_x } else { right_x },
             sub_y,
             block_w,
             unit_size,
             Weight::BOLD,
             col_amber,
-            true,
+            !is_rtl,
         );
 
-        // Thin segmented Boost Rail tucked cleanly in the lower safe band (beneath submarine)
-        let rail_w = (self.width as i32 - margin_x * 2).max(100);
+        // Thin segmented Boost Rail in lower safe band
+        let rail_w = track_w;
         let boost_y = self.height as i32 - margin_y - (135.0 * s) as i32;
         self.draw_text(
             boost_lbl,
             if is_rtl { right_x } else { left_x },
-            boost_y - (52.0 * s) as i32,
+            boost_y - (56.0 * s) as i32,
             block_w,
             (38.0 * s).max(10.0),
             Weight::BOLD,
@@ -219,7 +247,7 @@ impl CairoHudCanvas {
 
         let segments = 10;
         let gap = (10.0 * s).max(2.0) as i32;
-        let seg_w = (rail_w - gap * (segments - 1)) / segments;
+        let seg_w = ((rail_w - gap * (segments - 1)) / segments).max(2);
         let seg_h = (16.0 * s).max(4.0) as i32;
         let filled = ((snap.boost_charge_pct as usize * segments as usize) / 100).min(segments as usize);
         for i in 0..segments {
@@ -235,10 +263,10 @@ impl CairoHudCanvas {
             } else {
                 [28, 52, 74, 155]
             };
-            self.fill_rect(sx, boost_y, seg_w, seg_h, col);
+            self.fill_rect_fast(sx, boost_y, seg_w, seg_h, col);
         }
 
-        // Quiet sensor status line in the bottom safe margin
+        // Quiet sensor status line aligned with active language direction
         let foot_y = self.height as i32 - margin_y - (54.0 * s) as i32;
         self.draw_text(
             &snap.sensor_label,
@@ -246,18 +274,18 @@ impl CairoHudCanvas {
             foot_y,
             rail_w,
             (32.0 * s).max(9.0),
-            Weight::MEDIUM,
-            [140, 178, 198, 185],
-            false,
+            Weight::BOLD,
+            [140, 178, 198, 190],
+            is_rtl,
         );
 
-        // State overlays only when not actively riding (keeps central 75% clear in ride!)
+        // Center overlays only when not riding
         match snap.state {
             RideState::Attract => {
                 let cy = (h * 0.34) as i32;
-                let cw = self.width as i32 - margin_x * 2;
-                self.fill_rect(margin_x, cy, cw, (320.0 * s) as i32, [6, 14, 24, 195]);
-                self.fill_rect(margin_x, cy, cw, (6.0 * s).max(2.0) as i32, col_amber);
+                let cw = track_w;
+                self.fill_rect_fast(margin_x, cy, cw, (320.0 * s) as i32, [6, 14, 24, 198]);
+                self.fill_rect_fast(margin_x, cy, cw, (6.0 * s).max(2.0) as i32, col_amber);
                 self.draw_text(
                     &snap.title,
                     margin_x + (32.0 * s) as i32,
@@ -281,14 +309,14 @@ impl CairoHudCanvas {
             }
             RideState::WakeWait => {
                 let cy = (h * 0.40) as i32;
-                let cw = self.width as i32 - margin_x * 2;
+                let cw = track_w;
                 let msg = if is_rtl {
                     "بدّل لبضع ثوانٍ لإيقاظ الحساس"
                 } else {
                     "PEDAL TO WAKE SENSOR"
                 };
-                self.fill_rect(margin_x, cy, cw, (170.0 * s) as i32, [14, 18, 24, 215]);
-                self.fill_rect(margin_x, cy, cw, (6.0 * s).max(2.0) as i32, col_amber);
+                self.fill_rect_fast(margin_x, cy, cw, (170.0 * s) as i32, [14, 18, 24, 215]);
+                self.fill_rect_fast(margin_x, cy, cw, (6.0 * s).max(2.0) as i32, col_amber);
                 self.draw_text(
                     msg,
                     margin_x + (32.0 * s) as i32,
@@ -302,13 +330,13 @@ impl CairoHudCanvas {
             }
             RideState::Countdown => {
                 let cy = (h * 0.40) as i32;
-                let cw = self.width as i32 - margin_x * 2;
+                let cw = track_w;
                 let msg = if is_rtl {
                     format!("الغوص خلال \u{2066}{}\u{2069}", snap.countdown_sec)
                 } else {
                     format!("DIVE IN {}", snap.countdown_sec)
                 };
-                self.fill_rect(margin_x, cy, cw, (200.0 * s) as i32, [6, 14, 24, 200]);
+                self.fill_rect_fast(margin_x, cy, cw, (200.0 * s) as i32, [6, 14, 24, 200]);
                 self.draw_text(
                     &msg,
                     margin_x + (32.0 * s) as i32,
@@ -322,9 +350,9 @@ impl CairoHudCanvas {
             }
             RideState::Finish => {
                 let cy = (h * 0.30) as i32;
-                let cw = self.width as i32 - margin_x * 2;
-                self.fill_rect(margin_x, cy, cw, (430.0 * s) as i32, [6, 14, 24, 220]);
-                self.fill_rect(margin_x, cy, cw, (8.0 * s).max(2.0) as i32, col_amber);
+                let cw = track_w;
+                self.fill_rect_fast(margin_x, cy, cw, (430.0 * s) as i32, [6, 14, 24, 220]);
+                self.fill_rect_fast(margin_x, cy, cw, (8.0 * s).max(2.0) as i32, col_amber);
                 let head = if is_rtl { "وصلت إلى الخزينة!" } else { "VAULT REACHED" };
                 let sec = snap.finish_cs as f32 / 100.0;
                 let time_line = if is_rtl {
@@ -373,9 +401,9 @@ impl CairoHudCanvas {
 
         if snap.staff_open {
             let cy = (h * 0.18) as i32;
-            let cw = self.width as i32 - margin_x * 2;
-            self.fill_rect(margin_x, cy, cw, (290.0 * s) as i32, [10, 12, 22, 235]);
-            self.fill_rect(margin_x, cy, cw, (5.0 * s).max(2.0) as i32, col_amber);
+            let cw = track_w;
+            self.fill_rect_fast(margin_x, cy, cw, (290.0 * s) as i32, [10, 12, 22, 235]);
+            self.fill_rect_fast(margin_x, cy, cw, (5.0 * s).max(2.0) as i32, col_amber);
             let title = if is_rtl { "قائمة المشغّل" } else { "STAFF MENU" };
             let stats = format!(
                 "RIDES {}  |  PRIZES LEFT {}  |  BOOSTS {}",
@@ -405,6 +433,15 @@ impl CairoHudCanvas {
 
         self.last_snapshot = Some(snap.clone());
         Some(&self.pixels)
+    }
+
+    fn clear_rows(&mut self, y0: i32, y1: i32) {
+        let start = y0.max(0).min(self.height as i32) as usize;
+        let end = y1.max(0).min(self.height as i32) as usize;
+        if end > start {
+            let row_bytes = self.width as usize * 4;
+            self.pixels[start * row_bytes..end * row_bytes].fill(0);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -454,23 +491,32 @@ impl CairoHudCanvas {
         });
     }
 
-    fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, rgba: [u8; 4]) {
-        let x0 = x.max(0);
-        let y0 = y.max(0);
-        let x1 = (x + w).min(self.width as i32);
-        let y1 = (y + h).min(self.height as i32);
+    fn fill_rect_fast(&mut self, x: i32, y: i32, w: i32, h: i32, rgba: [u8; 4]) {
+        let x0 = x.max(0).min(self.width as i32) as usize;
+        let y0 = y.max(0).min(self.height as i32) as usize;
+        let x1 = (x + w).max(0).min(self.width as i32) as usize;
+        let y1 = (y + h).max(0).min(self.height as i32) as usize;
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let stride = self.width as usize;
         for py in y0..y1 {
-            for px in x0..x1 {
-                let idx = ((py as usize) * (self.width as usize) + (px as usize)) * 4;
-                blend_pixel(&mut self.pixels, idx, rgba);
+            let row_start = (py * stride + x0) * 4;
+            let row_end = (py * stride + x1) * 4;
+            for px in self.pixels[row_start..row_end].as_chunks_mut::<4>().0 {
+                *px = rgba;
             }
         }
     }
 
-    fn fill_vertical_gradient(&mut self, y0: i32, y1: i32, top: [u8; 4], bot: [u8; 4]) {
-        let start = y0.max(0);
-        let end = y1.min(self.height as i32);
+    fn fill_vertical_gradient_fast(&mut self, y0: i32, y1: i32, top: [u8; 4], bot: [u8; 4]) {
+        let start = y0.max(0).min(self.height as i32) as usize;
+        let end = y1.max(0).min(self.height as i32) as usize;
+        if end <= start {
+            return;
+        }
         let span = (end - start).max(1) as f32;
+        let stride = self.width as usize;
         for py in start..end {
             let t = (py - start) as f32 / span;
             let c = [
@@ -479,9 +525,10 @@ impl CairoHudCanvas {
                 (top[2] as f32 + (bot[2] as f32 - top[2] as f32) * t) as u8,
                 (top[3] as f32 + (bot[3] as f32 - top[3] as f32) * t) as u8,
             ];
-            for px in 0..self.width as usize {
-                let idx = ((py as usize) * (self.width as usize) + px) * 4;
-                blend_pixel(&mut self.pixels, idx, c);
+            let row_start = py * stride * 4;
+            let row_end = row_start + stride * 4;
+            for px in self.pixels[row_start..row_end].as_chunks_mut::<4>().0 {
+                *px = c;
             }
         }
     }
@@ -530,6 +577,39 @@ pub fn format_sensor_label(state: SensorState, name: &str, lang: Language) -> St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolves_static_cairo_bold_and_black_without_system_fallback() {
+        let mut hud = CairoHudCanvas::new(540, 960);
+        // Verify embedded font DB has ONLY Cairo Bold (700) and Cairo Black (900)
+        let faces: Vec<_> = hud.font_system.db().faces().collect();
+        assert_eq!(faces.len(), 2, "must load exactly Cairo Bold and Cairo Black");
+        for face in &faces {
+            assert!(
+                face.families.iter().any(|(name, _)| name == "Cairo"),
+                "embedded face must be Cairo"
+            );
+        }
+
+        // Verify shaping Arabic + numerals in Weight::BLACK resolves strictly to Cairo Black
+        let mut buf = Buffer::new(&mut hud.font_system, Metrics::new(64.0, 80.0));
+        buf.set_text(
+            &mut hud.font_system,
+            "السرعة 108 كم/س SPEED",
+            Attrs::new().family(Family::Name("Cairo")).weight(Weight::BLACK),
+            Shaping::Advanced,
+        );
+        buf.shape_until_scroll(&mut hud.font_system, false);
+        let mut glyph_count = 0usize;
+        for run in buf.layout_runs() {
+            for g in run.glyphs {
+                let face = hud.font_system.db().face(g.font_id).unwrap();
+                assert_eq!(face.weight.0, 900, "BLACK text must resolve to Cairo Black 900");
+                glyph_count += 1;
+            }
+        }
+        assert!(glyph_count > 10);
+    }
 
     #[test]
     fn renders_arabic_rtl_and_english_cairo_hud_pixels() {

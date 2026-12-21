@@ -9,12 +9,19 @@ pub struct SceneInstance {
 }
 
 #[derive(Debug, Clone)]
+pub struct RotorMeshRef {
+    pub mesh_id: usize,
+    pub pivot: Vec3,
+    pub spin_dir: f32,
+}
+
+#[derive(Debug, Clone)]
 pub struct WorldScene {
     pub track: SplineTrack,
     pub meshes: Vec<PbrPrimitiveMesh>,
     pub static_instances: Vec<SceneInstance>,
     pub sub_mesh_ids: Vec<usize>,
-    pub rotor_mesh_ids: Vec<usize>,
+    pub rotor_meshes: Vec<RotorMeshRef>,
     pub plume_mesh_id: usize,
 }
 
@@ -55,21 +62,27 @@ impl WorldScene {
             });
         }
 
-        // 2. Spinning Impeller Rotors (.glb if available)
-        let mut rotor_mesh_ids = Vec::new();
+        // 2. Spinning Impeller Rotors (.glb if available, split cleanly per duct with exact local pivot)
+        let mut rotor_meshes = Vec::new();
         if let Some(dir) = models_dir {
             let rot_path = dir.join("rotors.glb");
             if rot_path.exists()
                 && let Ok(prims) = MeshData::load_gltf_pbr(&rot_path)
             {
                 for p in prims {
-                    rotor_mesh_ids.push(meshes.len());
+                    let pivot = mesh_centroid(&p.mesh);
+                    let spin_dir = if pivot.x < 0.0 { -1.0 } else { 1.0 };
+                    rotor_meshes.push(RotorMeshRef {
+                        mesh_id: meshes.len(),
+                        pivot,
+                        spin_dir,
+                    });
                     meshes.push(p);
                 }
             }
         }
-        if rotor_mesh_ids.is_empty() {
-            rotor_mesh_ids.push(meshes.len());
+        if rotor_meshes.is_empty() {
+            let id = meshes.len();
             meshes.push(PbrPrimitiveMesh {
                 mesh: MeshData::build_propeller(skin.accent_color),
                 material: PbrMaterialData {
@@ -77,6 +90,11 @@ impl WorldScene {
                     roughness_factor: 0.25,
                     ..Default::default()
                 },
+            });
+            rotor_meshes.push(RotorMeshRef {
+                mesh_id: id,
+                pivot: Vec3::new(0.0, 0.0, -2.35),
+                spin_dir: 1.0,
             });
         }
 
@@ -139,7 +157,7 @@ impl WorldScene {
             meshes,
             static_instances,
             sub_mesh_ids,
-            rotor_mesh_ids,
+            rotor_meshes,
             plume_mesh_id,
         }
     }
@@ -167,11 +185,17 @@ impl WorldScene {
             meshes.push(p);
         }
 
-        let mut rotor_mesh_ids = Vec::new();
+        let mut rotor_meshes = Vec::new();
         let rot_path = models_dir.join("rotors.glb");
         if rot_path.exists() {
             for p in MeshData::load_gltf_pbr(&rot_path)? {
-                rotor_mesh_ids.push(meshes.len());
+                let pivot = mesh_centroid(&p.mesh);
+                let spin_dir = if pivot.x < 0.0 { -1.0 } else { 1.0 };
+                rotor_meshes.push(RotorMeshRef {
+                    mesh_id: meshes.len(),
+                    pivot,
+                    spin_dir,
+                });
                 meshes.push(p);
             }
         }
@@ -201,10 +225,24 @@ impl WorldScene {
             meshes,
             static_instances,
             sub_mesh_ids,
-            rotor_mesh_ids,
+            rotor_meshes,
             plume_mesh_id,
         })
     }
+}
+
+fn mesh_centroid(mesh: &MeshData) -> Vec3 {
+    if mesh.vertices.is_empty() {
+        return Vec3::ZERO;
+    }
+    let mut min = Vec3::splat(f32::INFINITY);
+    let mut max = Vec3::splat(f32::NEG_INFINITY);
+    for v in &mesh.vertices {
+        let p = Vec3::from_array(v.position);
+        min = min.min(p);
+        max = max.max(p);
+    }
+    (min + max) * 0.5
 }
 
 /// Generates a continuous enclosed sculpted ocean floor + curved basalt canyon walls along the spline.
