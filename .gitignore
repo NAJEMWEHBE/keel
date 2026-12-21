@@ -1,0 +1,17 @@
+/target/
+**/*.rs.bk
+.scratch/
+dist/
+build/
+*.apk
+*.idsig
+*.keystore
+*.jks
+*.so
+*.exe
+*.pdb
+*.log
+rattle-out-*.txt
+trace-100k.txt
+.DS_Store
+Thumbs.db

@@ -1,0 +1,23 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  rust-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Check workspace if members exist
+        run: |
+          if grep -q 'members = \[\]' Cargo.toml; then
+            echo "Workspace scaffold only; skipping cargo check."
+          else
+            cargo test --workspace
+            cargo clippy --workspace --all-targets -- -D warnings
+          fi
