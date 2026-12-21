@@ -1,0 +1,349 @@
+use std::marker::Model;
+
+// keel ride brain: pure u64 fixed-point rules, no floats.
+// Units: distance in millimetres, time in milliseconds, speed in mm/s,
+// cadence in tenths of an RPM (rpm_x10), boost charge in 0..=1000.
+//
+// Every public function is #[total] and needs no precondition, so any caller
+// (the oracle, a host bridge) can call it in any state. The invariants are
+// stated as "old holds -> new holds" contracts on every mutating call, and the
+// constructors establish them. See ../RULES.md for the rule list in prose.
+//
+// Counters that only grow (elapsed, idle, distance, rides, player ids) add
+// through sat_add and stop at 10^15, which keeps every value exact in a
+// JavaScript Number (below 2^53) for the mirror check.
+
+// ---------------------------------------------------------------------------
+// Pure helpers
+
+// min(a + b, 10^15)
+#[total]
+pub fn sat_add(a: u64, b: u64) -> u64
+    ensures { result ≤ 1000000000000000 }
+    ensures { a + b ≤ 1000000000000000 → result ≡ a + b }
+    ensures { b ≤ 1000000000000000 → b ≤ result }
+    ensures { b ≡ 0 → result ≤ a }
+{
+    if a >= 1000000000000000 { return 1000000000000000; }
+    if b >= 1000000000000000 - a { return 1000000000000000; }
+    a + b
+}
+
+// Cadence to target speed. 0 rpm stops, 110.0 rpm and above is the 80 km/h cap
+// (22222 mm/s), anything pedalled in between starts at a 4000 mm/s floor.
+#[total]
+pub fn target_speed_mms(rpm_x10: u64) -> u64
+    ensures { result ≤ 22222 }
+    ensures { rpm_x10 ≡ 0 → result ≡ 0 }
+    ensures { 1100 ≤ rpm_x10 → result ≡ 22222 }
+    ensures { 1 ≤ rpm_x10 → 4000 ≤ result }
+{
+    if rpm_x10 == 0 { return 0; }
+    if rpm_x10 >= 1100 { return 22222; }
+    4000 + (rpm_x10 * 18222) / 1100
+}
+
+// Boosted speed: +40 %.
+#[total]
+pub fn boosted_speed(base: u64) -> u64
+    requires { base ≤ 22222 }
+    ensures { result ≤ 31110 }
+    ensures { base ≡ 0 → result ≡ 0 }
+{
+    (base * 140) / 100
+}
+
+// Boost charge gained in one tick: dt_ms / 10, never past 1000.
+#[total]
+pub fn charge_gain(charge: u64, dt_ms: u64) -> u64
+    requires { dt_ms ≤ 500 }
+    ensures { charge ≤ 1000 → charge + result ≤ 1000 }
+    ensures { 1000 ≤ charge → result ≡ 0 }
+    ensures { result ≤ 50 }
+{
+    if charge >= 1000 { return 0; }
+    let room = 1000 - charge;
+    let add = (dt_ms * 100) / 1000;
+    if add < room { return add; }
+    room
+}
+
+// INIT argument check: track 1..=100_000_000 mm, max_boosts 0..=1000,
+// stocked and has_cap 0 or 1, prize stock and day limit 0..=1_000_000_000.
+#[total]
+pub fn valid_init(track_mm: u64, max_boosts: u64, stocked: u64, prize_stock: u64, has_cap: u64, day_limit: u64) -> bool
+    ensures { result ≡ true → 1 ≤ track_mm × track_mm ≤ 100000000 × max_boosts ≤ 1000 }
+    ensures { result ≡ true → stocked ≤ 1 × has_cap ≤ 1 × prize_stock ≤ 1000000000 × day_limit ≤ 1000000000 }
+    ensures { track_mm ≡ 0 → result ≡ false }
+{
+    if track_mm == 0 || track_mm > 100000000 { return false; }
+    if max_boosts > 1000 { return false; }
+    if stocked > 1 || has_cap > 1 { return false; }
+    if prize_stock > 1000000000 || day_limit > 1000000000 { return false; }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Ride engine
+
+#[derive(Drop)]
+pub struct RideEngine {
+    pub state: u64,
+    pub track_length_mm: u64,
+    pub distance_mm: u64,
+    pub elapsed_ms: u64,
+    pub speed_mms: u64,
+    pub boost_charge: u64,
+    pub boost_active_ms: u64,
+    pub boosts_used: u64,
+    pub max_boosts: u64,
+    pub idle_ms: u64,
+    pub next_player_id: u64,
+    pub best_time_ms: u64,
+    pub completed_rides: u64,
+}
+impl Model for RideEngine {
+    ghost Value = { specs.RideEngine };
+    ghost RideEngine = { λ state track_length_mm distance_mm elapsed_ms speed_mms boost_charge boost_active_ms boosts_used max_boosts idle_ms next_player_id best_time_ms completed_rides. record { state = state; track_length_mm = track_length_mm; distance_mm = distance_mm; elapsed_ms = elapsed_ms; speed_mms = speed_mms; boost_charge = boost_charge; boost_active_ms = boost_active_ms; boosts_used = boosts_used; max_boosts = max_boosts; idle_ms = idle_ms; next_player_id = next_player_id; best_time_ms = best_time_ms; completed_rides = completed_rides } };
+}
+
+#[total]
+pub fn new_ride(track_length_mm: u64, max_boosts: u64) -> RideEngine
+{
+    RideEngine {
+        state: 0,
+        track_length_mm: track_length_mm,
+        distance_mm: 0,
+        elapsed_ms: 0,
+        speed_mms: 0,
+        boost_charge: 0,
+        boost_active_ms: 0,
+        boosts_used: 0,
+        max_boosts: max_boosts,
+        idle_ms: 0,
+        next_player_id: 1,
+        best_time_ms: 0,
+        completed_rides: 0,
+    }
+}
+
+impl RideEngine {
+    // START: Attract, WakeWait or Finish -> WakeWait (no sensor yet) or Countdown.
+    #[total]
+    pub fn start(&mut self, awake: bool) -> bool
+        ensures { result ≡ false → self.new ≡ self.old }
+        ensures { self.old.state ≡ 2 → result ≡ false }
+        ensures { self.old.state ≡ 3 → result ≡ false }
+        ensures { result ≡ true → awake ≡ true → self.new.state ≡ 2 }
+        ensures { result ≡ true → awake ≡ false → self.new.state ≡ 1 }
+        ensures { self.new.boosts_used ≡ self.old.boosts_used × self.new.max_boosts ≡ self.old.max_boosts × self.new.boost_charge ≡ self.old.boost_charge × self.new.distance_mm ≡ self.old.distance_mm × self.new.track_length_mm ≡ self.old.track_length_mm × self.new.boost_active_ms ≡ self.old.boost_active_ms }
+        ensures { self.old.state ≤ 4 → self.new.state ≤ 4 }
+        ensures { (1 ≤ self.old.boost_active_ms → self.old.boost_charge ≡ 0) → 1 ≤ self.new.boost_active_ms → self.new.boost_charge ≡ 0 }
+    {
+        if self.state != 0 && self.state != 1 && self.state != 4 { return false; }
+        if awake { self.state = 2; } else { self.state = 1; }
+        true
+    }
+
+    // BEGIN_RIDE: Countdown -> Ride with a clean ride slate.
+    #[total]
+    pub fn begin_ride(&mut self) -> bool
+        ensures { result ≡ false → self.new ≡ self.old }
+        ensures { ¬ (self.old.state ≡ 2) → result ≡ false }
+        ensures { self.old.state ≡ 2 → result ≡ true }
+        ensures { result ≡ true → self.new.state ≡ 3 × self.new.distance_mm ≡ 0 × self.new.elapsed_ms ≡ 0 × self.new.speed_mms ≡ 0 × self.new.boosts_used ≡ 0 × self.new.boost_charge ≡ 0 × self.new.boost_active_ms ≡ 0 × self.new.idle_ms ≡ 0 }
+        ensures { self.new.max_boosts ≡ self.old.max_boosts × self.new.track_length_mm ≡ self.old.track_length_mm × self.new.completed_rides ≡ self.old.completed_rides × self.new.best_time_ms ≡ self.old.best_time_ms }
+        ensures { self.old.boosts_used ≤ self.old.max_boosts → self.new.boosts_used ≤ self.new.max_boosts }
+        ensures { self.old.boost_charge ≤ 1000 → self.new.boost_charge ≤ 1000 }
+        ensures { self.old.distance_mm ≤ self.old.track_length_mm → self.new.distance_mm ≤ self.new.track_length_mm }
+        ensures { self.old.state ≤ 4 → self.new.state ≤ 4 }
+    {
+        if self.state != 2 { return false; }
+        self.state = 3;
+        self.distance_mm = 0;
+        self.elapsed_ms = 0;
+        self.speed_mms = 0;
+        self.boosts_used = 0;
+        self.boost_charge = 0;
+        self.boost_active_ms = 0;
+        self.idle_ms = 0;
+        true
+    }
+
+    // RESET: back to Attract from anywhere; the ride slate is cleared, the
+    // leaderboard (best time, completed rides, next player id) is kept.
+    #[total]
+    pub fn reset(&mut self)
+        ensures { self.new.state ≡ 0 × self.new.distance_mm ≡ 0 × self.new.elapsed_ms ≡ 0 × self.new.speed_mms ≡ 0 × self.new.boosts_used ≡ 0 × self.new.boost_charge ≡ 0 × self.new.boost_active_ms ≡ 0 × self.new.idle_ms ≡ 0 }
+        ensures { self.new.max_boosts ≡ self.old.max_boosts × self.new.track_length_mm ≡ self.old.track_length_mm × self.new.completed_rides ≡ self.old.completed_rides × self.new.best_time_ms ≡ self.old.best_time_ms × self.new.next_player_id ≡ self.old.next_player_id }
+        ensures { self.new.boosts_used ≤ self.new.max_boosts }
+    {
+        self.state = 0;
+        self.distance_mm = 0;
+        self.elapsed_ms = 0;
+        self.speed_mms = 0;
+        self.boosts_used = 0;
+        self.boost_charge = 0;
+        self.boost_active_ms = 0;
+        self.idle_ms = 0;
+    }
+
+    // BOOST: only in Ride, only with a full charge, only when no boost is
+    // running, and only while boosts_used < max_boosts.
+    #[total]
+    pub fn try_boost(&mut self) -> bool
+        ensures { result ≡ false → self.new ≡ self.old }
+        ensures { ¬ (self.old.state ≡ 3) → result ≡ false }
+        ensures { self.old.boost_charge < 1000 → result ≡ false }
+        ensures { 1 ≤ self.old.boost_active_ms → result ≡ false }
+        ensures { self.old.max_boosts ≤ self.old.boosts_used → result ≡ false }
+        ensures { result ≡ true → self.old.state ≡ 3 × 1000 ≤ self.old.boost_charge × self.old.boost_active_ms ≡ 0 × self.old.boosts_used < self.old.max_boosts }
+        ensures { self.old.state ≡ 3 → 1000 ≤ self.old.boost_charge → self.old.boost_active_ms ≡ 0 → self.old.boosts_used < self.old.max_boosts → result ≡ true }
+        ensures { result ≡ true → self.new.boost_charge ≡ 0 × self.new.boost_active_ms ≡ 3000 × self.new.boosts_used ≡ self.old.boosts_used + 1 }
+        ensures { self.new.state ≡ self.old.state × self.new.max_boosts ≡ self.old.max_boosts × self.new.distance_mm ≡ self.old.distance_mm × self.new.track_length_mm ≡ self.old.track_length_mm }
+        ensures { self.old.boosts_used ≤ self.old.max_boosts → self.new.boosts_used ≤ self.new.max_boosts }
+        ensures { self.old.boost_charge ≤ 1000 → self.new.boost_charge ≤ 1000 }
+        ensures { self.old.boost_active_ms ≤ 3000 → self.new.boost_active_ms ≤ 3000 }
+        ensures { (1 ≤ self.old.boost_active_ms → self.old.boost_charge ≡ 0) → 1 ≤ self.new.boost_active_ms → self.new.boost_charge ≡ 0 }
+    {
+        if self.state != 3 { return false; }
+        if self.boost_charge < 1000 { return false; }
+        if self.boost_active_ms != 0 { return false; }
+        if self.boosts_used >= self.max_boosts { return false; }
+        self.boost_charge = 0;
+        self.boost_active_ms = 3000;
+        self.boosts_used += 1;
+        true
+    }
+
+    // TICK: one bounded simulation step (dt_ms 1..=500), Ride only.
+    // Returns 0 rejected (state unchanged), 1 riding, 2 finished, 3 abandoned.
+    #[total]
+    pub fn step_tick(&mut self, dt_ms: u64, rpm_x10: u64) -> u64
+        ensures { result ≤ 3 }
+        ensures { dt_ms ≡ 0 → result ≡ 0 }
+        ensures { 500 < dt_ms → result ≡ 0 }
+        ensures { ¬ (self.old.state ≡ 3) → result ≡ 0 }
+        ensures { result ≡ 0 → self.new ≡ self.old }
+        ensures { self.new.boosts_used ≡ self.old.boosts_used × self.new.max_boosts ≡ self.old.max_boosts × self.new.track_length_mm ≡ self.old.track_length_mm }
+        ensures { self.old.boosts_used ≤ self.old.max_boosts → self.new.boosts_used ≤ self.new.max_boosts }
+        ensures { self.old.boost_charge ≤ 1000 → self.new.boost_charge ≤ 1000 }
+        ensures { self.new.boost_active_ms ≤ self.old.boost_active_ms }
+        ensures { (1 ≤ self.old.boost_active_ms → self.old.boost_charge ≡ 0) → 1 ≤ self.new.boost_active_ms → self.new.boost_charge ≡ 0 }
+        ensures { 1 ≤ self.old.boost_active_ms → self.new.boost_charge ≡ self.old.boost_charge }
+        ensures { rpm_x10 < 700 → self.new.boost_charge ≡ self.old.boost_charge }
+        ensures { self.old.distance_mm ≤ self.old.track_length_mm → self.new.distance_mm ≤ self.new.track_length_mm }
+        ensures { self.old.state ≤ 4 → self.new.state ≤ 4 }
+        ensures { result ≡ 1 → self.new.state ≡ 3 × self.new.speed_mms ≤ 31110 }
+        ensures { result ≡ 2 → self.new.state ≡ 4 × self.new.distance_mm ≡ self.new.track_length_mm × self.new.speed_mms ≤ 31110 }
+        ensures { result ≡ 2 → self.old.completed_rides < 1000000000000000 → self.new.completed_rides ≡ self.old.completed_rides + 1 }
+        ensures { result ≡ 2 → 1 ≤ self.new.best_time_ms × self.new.best_time_ms ≤ self.new.elapsed_ms }
+        ensures { result ≡ 3 → self.new.state ≡ 0 × self.new.speed_mms ≡ 0 × self.new.completed_rides ≡ self.old.completed_rides × self.new.best_time_ms ≡ self.old.best_time_ms × self.new.next_player_id ≡ self.old.next_player_id }
+        ensures { 1 ≤ result → self.old.elapsed_ms + dt_ms ≤ 1000000000000000 → self.new.elapsed_ms ≡ self.old.elapsed_ms + dt_ms }
+        ensures { 1 ≤ result → 1 ≤ rpm_x10 → self.new.idle_ms ≡ 0 }
+    {
+        if dt_ms == 0 || dt_ms > 500 { return 0; }
+        if self.state != 3 { return 0; }
+        let base = target_speed_mms(rpm_x10);
+        let boosting = self.boost_active_ms > 0;
+        let effective = if boosting { boosted_speed(base) } else { base };
+        if boosting {
+            if self.boost_active_ms > dt_ms {
+                self.boost_active_ms -= dt_ms;
+            } else {
+                self.boost_active_ms = 0;
+            }
+        } else if rpm_x10 >= 700 {
+            self.boost_charge += charge_gain(self.boost_charge, dt_ms);
+        }
+        self.speed_mms = effective;
+        self.distance_mm = sat_add(self.distance_mm, (effective * dt_ms) / 1000);
+        self.elapsed_ms = sat_add(self.elapsed_ms, dt_ms);
+        if rpm_x10 == 0 {
+            self.idle_ms = sat_add(self.idle_ms, dt_ms);
+        } else {
+            self.idle_ms = 0;
+        }
+        if self.idle_ms >= 10000 {
+            self.state = 0;
+            self.speed_mms = 0;
+            return 3;
+        }
+        if self.distance_mm >= self.track_length_mm {
+            self.state = 4;
+            self.distance_mm = self.track_length_mm;
+            self.completed_rides = sat_add(self.completed_rides, 1);
+            self.next_player_id = sat_add(self.next_player_id, 1);
+            if self.best_time_ms == 0 || self.elapsed_ms < self.best_time_ms {
+                self.best_time_ms = self.elapsed_ms;
+            }
+            return 2;
+        }
+        1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Prize slot (optional)
+
+#[derive(Drop)]
+pub struct PrizeSlot {
+    pub stock: u64,
+    pub start_stock: u64,
+    pub has_cap: bool,
+    pub day_limit: u64,
+    pub won_today: u64,
+}
+impl Model for PrizeSlot {
+    ghost Value = { specs.PrizeSlot };
+    ghost PrizeSlot = { λ stock start_stock has_cap day_limit won_today. record { stock = stock; start_stock = start_stock; has_cap = has_cap; day_limit = day_limit; won_today = won_today } };
+}
+
+#[total]
+pub fn new_prize(start_stock: u64, has_cap: bool, day_limit: u64) -> PrizeSlot
+{
+    PrizeSlot { stock: start_stock, start_stock: start_stock, has_cap: has_cap, day_limit: day_limit, won_today: 0 }
+}
+
+impl PrizeSlot {
+    // AWARD: a stocked prize needs stock; a capped slot stops at day_limit wins.
+    #[total]
+    pub fn try_award(&mut self, stocked: bool) -> bool
+        ensures { result ≡ false → self.new ≡ self.old }
+        ensures { stocked ≡ true → self.old.stock ≡ 0 → result ≡ false }
+        ensures { self.old.has_cap ≡ true → self.old.day_limit ≤ self.old.won_today → result ≡ false }
+        ensures { result ≡ true → stocked ≡ true → 1 ≤ self.old.stock × self.new.stock + 1 ≡ self.old.stock }
+        ensures { result ≡ true → stocked ≡ false → self.new.stock ≡ self.old.stock }
+        ensures { result ≡ true → self.new.won_today ≡ self.old.won_today + 1 }
+        ensures { result ≡ true → self.old.has_cap ≡ true → self.old.won_today < self.old.day_limit }
+        ensures { self.new.start_stock ≡ self.old.start_stock × self.new.has_cap ≡ self.old.has_cap × self.new.day_limit ≡ self.old.day_limit }
+        ensures { self.new.stock ≤ self.old.stock }
+        ensures { self.old.stock ≤ self.old.start_stock → self.new.stock ≤ self.new.start_stock }
+        ensures { self.old.has_cap ≡ true → self.old.won_today ≤ self.old.day_limit → self.new.won_today ≤ self.new.day_limit }
+    {
+        if stocked && self.stock == 0 { return false; }
+        if self.has_cap && self.won_today >= self.day_limit { return false; }
+        if self.won_today >= 1000000000000000 { return false; }
+        if stocked { self.stock -= 1; }
+        self.won_today += 1;
+        true
+    }
+
+    // ROLLOVER: a new day clears today's win count.
+    #[total]
+    pub fn day_rollover(&mut self)
+        ensures { self.new.won_today ≡ 0 }
+        ensures { self.new.stock ≡ self.old.stock × self.new.start_stock ≡ self.old.start_stock × self.new.has_cap ≡ self.old.has_cap × self.new.day_limit ≡ self.old.day_limit }
+    {
+        self.won_today = 0;
+    }
+
+    // REFILL: stock goes back to its start value.
+    #[total]
+    pub fn refill_stock(&mut self)
+        ensures { self.new.stock ≡ self.new.start_stock }
+        ensures { self.new.won_today ≡ self.old.won_today × self.new.start_stock ≡ self.old.start_stock × self.new.has_cap ≡ self.old.has_cap × self.new.day_limit ≡ self.old.day_limit }
+    {
+        self.stock = self.start_stock;
+    }
+}
