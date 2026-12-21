@@ -1,0 +1,21 @@
+[package]
+name = "keel-android"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Android JNI cdylib bridge hosting keel's wgpu 3D surface and BLE cadence callbacks"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+jni = "0.21"
+keel-core = { path = "../keel-core" }
+keel-render = { path = "../keel-render", default-features = false }
+pollster.workspace = true
+raw-window-handle.workspace = true
+wgpu.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+ndk-sys = "0.6"
