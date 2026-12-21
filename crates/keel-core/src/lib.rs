@@ -7,7 +7,7 @@ pub mod world;
 
 pub use brain::{LeaderboardEntry, PrizeSlot, RideEngine, RideState, SensorState};
 pub use csc::{CadenceTracker, CscFeature, CscMeasurement};
-pub use mesh::{MeshData, Vertex};
+pub use mesh::{MeshData, PbrMaterialData, PbrPrimitiveMesh, TextureData, Vertex};
 pub use skin::{Language, PrizeTierConfig, SkinPack, ZoneCopy};
 pub use spline::{SplineFrame, SplineTrack};
 pub use world::{SceneInstance, WorldScene};

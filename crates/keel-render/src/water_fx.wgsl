@@ -1,0 +1,47 @@
+struct CameraUniform {
+    view_proj: mat4x4<f32>,
+    camera_pos: vec4<f32>,
+    fog_color: vec4<f32>,
+    sky_fog_color: vec4<f32>,
+    light_dir_boost: vec4<f32>,
+};
+
+@group(0) @binding(0)
+var<uniform> cam: CameraUniform;
+
+struct FxVertex {
+    @location(0) pos: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) color: vec4<f32>,
+};
+
+struct FxOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) color: vec4<f32>,
+    @location(2) dist: f32,
+};
+
+@vertex
+fn vs_main(v: FxVertex) -> FxOut {
+    let t = cam.camera_pos.w;
+    let sway = sin(t * 0.65 + v.pos.z * 0.08) * 0.45 * v.uv.y;
+    let world_pos = vec3<f32>(v.pos.x + sway, v.pos.y, v.pos.z);
+
+    var out: FxOut;
+    out.clip_pos = cam.view_proj * vec4<f32>(world_pos, 1.0);
+    out.uv = v.uv;
+    out.color = v.color;
+    out.dist = length(cam.camera_pos.xyz - world_pos);
+    return out;
+}
+
+@fragment
+fn fs_main(in: FxOut) -> @location(0) vec4<f32> {
+    // Soft feathered shaft edge across X and gentle vertical fade down into the abyss
+    let horiz = sin(clamp(in.uv.x, 0.0, 1.0) * 3.14159265);
+    let vert = pow(1.0 - clamp(in.uv.y, 0.0, 1.0), 1.35);
+    let dist_fade = exp(-in.dist * 0.011);
+    let alpha = horiz * horiz * vert * dist_fade * in.color.a;
+    return vec4<f32>(in.color.rgb * alpha, alpha);
+}

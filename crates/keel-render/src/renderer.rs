@@ -1,9 +1,9 @@
-use crate::hud::{HudBuilder, HudVertex};
+use crate::text::{format_sensor_label, CairoHudCanvas, HudSnapshot};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use keel_core::{
-    CadenceTracker, Language, MeshData, RideEngine, RideState, SensorState, SkinPack, Vertex,
-    WorldScene,
+    CadenceTracker, Language, PbrPrimitiveMesh, RideEngine, RideState, SensorState, SkinPack,
+    TextureData, Vertex, WorldScene,
 };
 use std::path::Path;
 use wgpu::util::DeviceExt;
@@ -20,7 +20,16 @@ struct CameraUniform {
     view_proj: [[f32; 4]; 4],
     camera_pos: [f32; 4],
     fog_color: [f32; 4],
-    light_dir_and_density: [f32; 4],
+    sky_fog_color: [f32; 4],
+    light_dir_boost: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct MaterialUniform {
+    base_color: [f32; 4],
+    emissive_and_metal: [f32; 4],
+    roughness_and_flags: [f32; 4],
 }
 
 #[repr(C)]
@@ -29,10 +38,19 @@ struct InstanceRaw {
     model: [[f32; 4]; 4],
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct FxVertex {
+    pos: [f32; 3],
+    uv: [f32; 2],
+    color: [f32; 4],
+}
+
 struct GpuMesh {
     vertex_buf: wgpu::Buffer,
     index_buf: wgpu::Buffer,
     index_count: u32,
+    material_bg: wgpu::BindGroup,
     static_instances: Option<(wgpu::Buffer, u32)>,
 }
 
@@ -49,17 +67,27 @@ pub struct KeelSession {
     pub autopedal_rpm_x10: u64,
     pub simulated_rpm_x10: u64,
     pub last_tick_ms: Option<u64>,
+    pub elapsed_wall_sec: f32,
     pub countdown_ms: u64,
     pub finish_hold_ms: u64,
     pub attract_t: f32,
     pub prop_angle_rad: f32,
     pub current_rpm_x10: u64,
+    pub boost_fov_blend: f32,
 }
 
 impl KeelSession {
     pub fn new(skin: SkinPack) -> Self {
+        Self::with_world(skin.clone(), WorldScene::build_deep_sea(&skin))
+    }
+
+    pub fn with_assets(skin: SkinPack, models_dir: Option<&Path>) -> Self {
+        let world = WorldScene::build_with_assets(&skin, models_dir);
+        Self::with_world(skin, world)
+    }
+
+    pub fn with_world(skin: SkinPack, world: WorldScene) -> Self {
         let language = skin.default_language;
-        let world = WorldScene::build_deep_sea(&skin);
         let (stocked, prize) = if let Some(tier) = skin.prize_tiers.first() {
             (
                 tier.stock > 0,
@@ -86,11 +114,13 @@ impl KeelSession {
             autopedal_rpm_x10: 0,
             simulated_rpm_x10: 0,
             last_tick_ms: None,
+            elapsed_wall_sec: 0.0,
             countdown_ms: 0,
             finish_hold_ms: 0,
             attract_t: 0.05,
             prop_angle_rad: 0.0,
             current_rpm_x10: 0,
+            boost_fov_blend: 0.0,
         }
     }
 
@@ -146,20 +176,27 @@ impl KeelSession {
             None => 16,
         };
         self.last_tick_ms = Some(now_ms);
+        let dt_s = dt_ms as f32 * 0.001;
+        self.elapsed_wall_sec += dt_s;
 
         let ble_rpm = self.cadence.current_rpm_x10(now_ms);
         let rpm_x10 = ble_rpm.max(self.autopedal_rpm_x10).max(self.simulated_rpm_x10);
         self.current_rpm_x10 = rpm_x10;
-        // Decay keyboard pedal tap smoothly
         self.simulated_rpm_x10 = self.simulated_rpm_x10.saturating_sub(dt_ms / 2);
 
-        let dt_s = dt_ms as f32 * 0.001;
-        let spin_rate = 2.2 + (rpm_x10 as f32 / 100.0) * 1.8 + if self.engine.boost_active_ms > 0 { 10.0 } else { 0.0 };
+        let spin_rate = 2.6
+            + (rpm_x10 as f32 / 100.0) * 2.2
+            + if self.engine.boost_active_ms > 0 { 12.0 } else { 0.0 };
         self.prop_angle_rad = (self.prop_angle_rad + spin_rate * dt_s) % std::f32::consts::TAU;
+
+        // Smooth 180 ms boost FOV easing (Astra spec: 54° -> 64°)
+        let target_blend = if self.engine.boost_active_ms > 0 { 1.0 } else { 0.0 };
+        let step = (dt_s / 0.18).min(1.0);
+        self.boost_fov_blend += (target_blend - self.boost_fov_blend) * step;
 
         match self.engine.state {
             RideState::Attract => {
-                self.attract_t = (self.attract_t + dt_s * 0.018) % 0.92;
+                self.attract_t = (self.attract_t + dt_s * 0.016) % 0.92;
                 if rpm_x10 >= 150 {
                     self.engine.start(true);
                     self.countdown_ms = 2_400;
@@ -215,12 +252,18 @@ pub struct KeelRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     pipeline_3d: wgpu::RenderPipeline,
+    pipeline_fx: wgpu::RenderPipeline,
     pipeline_hud: wgpu::RenderPipeline,
     camera_buf: wgpu::Buffer,
     camera_bind_group: wgpu::BindGroup,
     dynamic_instance_buf: wgpu::Buffer,
-    hud_vertex_buf: wgpu::Buffer,
-    hud_capacity: usize,
+    fx_vertex_buf: wgpu::Buffer,
+    fx_vertex_count: u32,
+    hud_bgl: wgpu::BindGroupLayout,
+    hud_sampler: wgpu::Sampler,
+    hud_tex: wgpu::Texture,
+    hud_bg: wgpu::BindGroup,
+    hud_canvas: CairoHudCanvas,
     meshes: Vec<GpuMesh>,
     depth_view: wgpu::TextureView,
     width: u32,
@@ -241,19 +284,24 @@ impl KeelRenderer {
         let height = height.max(1);
 
         let shader_3d = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("keel3d"),
+            label: Some("keel3d-pbr-ocean"),
             source: wgpu::ShaderSource::Wgsl(include_str!("keel3d.wgsl").into()),
         });
+        let shader_fx = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("keel-water-fx"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("water_fx.wgsl").into()),
+        });
         let shader_hud = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("hud2d"),
+            label: Some("keel-hud-cairo"),
             source: wgpu::ShaderSource::Wgsl(include_str!("hud2d.wgsl").into()),
         });
 
         let camera_uniform = CameraUniform {
             view_proj: Mat4::IDENTITY.to_cols_array_2d(),
-            camera_pos: [0.0, 0.0, 0.0, 1.0],
-            fog_color: [0.02, 0.16, 0.28, 1.0],
-            light_dir_and_density: [0.25, 0.95, 0.18, 0.012],
+            camera_pos: [0.0, 0.0, 0.0, 0.0],
+            fog_color: [0.01, 0.05, 0.11, 0.65],
+            sky_fog_color: [0.04, 0.16, 0.28, 0.010],
+            light_dir_boost: [0.22, 0.96, 0.18, 0.0],
         };
         let camera_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("keel-camera-ubo"),
@@ -282,9 +330,71 @@ impl KeelRenderer {
             }],
         });
 
+        let mat_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("keel-mat-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        multisampled: false,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        multisampled: false,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        multisampled: false,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
+        let mat_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("keel-mat-sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+
         let pipeline_layout_3d = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("keel-3d-layout"),
-            bind_group_layouts: &[&camera_bgl],
+            bind_group_layouts: &[&camera_bgl, &mat_bgl],
             push_constant_ranges: &[],
         });
 
@@ -292,26 +402,12 @@ impl KeelRenderer {
             array_stride: std::mem::size_of::<Vertex>() as wgpu::BufferAddress,
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &[
-                wgpu::VertexAttribute {
-                    offset: 0,
-                    shader_location: 0,
-                    format: wgpu::VertexFormat::Float32x3,
-                },
-                wgpu::VertexAttribute {
-                    offset: 12,
-                    shader_location: 1,
-                    format: wgpu::VertexFormat::Float32x3,
-                },
-                wgpu::VertexAttribute {
-                    offset: 24,
-                    shader_location: 2,
-                    format: wgpu::VertexFormat::Float32x3,
-                },
-                wgpu::VertexAttribute {
-                    offset: 36,
-                    shader_location: 3,
-                    format: wgpu::VertexFormat::Float32,
-                },
+                wgpu::VertexAttribute { offset: 0, shader_location: 0, format: wgpu::VertexFormat::Float32x3 },
+                wgpu::VertexAttribute { offset: 12, shader_location: 1, format: wgpu::VertexFormat::Float32x3 },
+                wgpu::VertexAttribute { offset: 24, shader_location: 2, format: wgpu::VertexFormat::Float32x4 },
+                wgpu::VertexAttribute { offset: 40, shader_location: 3, format: wgpu::VertexFormat::Float32x2 },
+                wgpu::VertexAttribute { offset: 48, shader_location: 4, format: wgpu::VertexFormat::Float32x3 },
+                wgpu::VertexAttribute { offset: 60, shader_location: 5, format: wgpu::VertexFormat::Float32 },
             ],
         };
 
@@ -319,31 +415,15 @@ impl KeelRenderer {
             array_stride: std::mem::size_of::<InstanceRaw>() as wgpu::BufferAddress,
             step_mode: wgpu::VertexStepMode::Instance,
             attributes: &[
-                wgpu::VertexAttribute {
-                    offset: 0,
-                    shader_location: 4,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-                wgpu::VertexAttribute {
-                    offset: 16,
-                    shader_location: 5,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-                wgpu::VertexAttribute {
-                    offset: 32,
-                    shader_location: 6,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-                wgpu::VertexAttribute {
-                    offset: 48,
-                    shader_location: 7,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
+                wgpu::VertexAttribute { offset: 0, shader_location: 6, format: wgpu::VertexFormat::Float32x4 },
+                wgpu::VertexAttribute { offset: 16, shader_location: 7, format: wgpu::VertexFormat::Float32x4 },
+                wgpu::VertexAttribute { offset: 32, shader_location: 8, format: wgpu::VertexFormat::Float32x4 },
+                wgpu::VertexAttribute { offset: 48, shader_location: 9, format: wgpu::VertexFormat::Float32x4 },
             ],
         };
 
         let pipeline_3d = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("keel-3d-pipeline"),
+            label: Some("keel-3d-pbr-pipeline"),
             layout: Some(&pipeline_layout_3d),
             vertex: wgpu::VertexState {
                 module: &shader_3d,
@@ -379,34 +459,102 @@ impl KeelRenderer {
             cache: None,
         });
 
-        let pipeline_layout_hud = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("keel-hud-layout"),
-            bind_group_layouts: &[],
+        let pipeline_layout_fx = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("keel-fx-layout"),
+            bind_group_layouts: &[&camera_bgl],
             push_constant_ranges: &[],
         });
 
+        let pipeline_fx = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("keel-water-fx-pipeline"),
+            layout: Some(&pipeline_layout_fx),
+            vertex: wgpu::VertexState {
+                module: &shader_fx,
+                entry_point: Some("vs_main"),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<FxVertex>() as wgpu::BufferAddress,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[
+                        wgpu::VertexAttribute { offset: 0, shader_location: 0, format: wgpu::VertexFormat::Float32x3 },
+                        wgpu::VertexAttribute { offset: 12, shader_location: 1, format: wgpu::VertexFormat::Float32x2 },
+                        wgpu::VertexAttribute { offset: 20, shader_location: 2, format: wgpu::VertexFormat::Float32x4 },
+                    ],
+                }],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader_fx,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::One,
+                            dst_factor: wgpu::BlendFactor::One,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                        alpha: wgpu::BlendComponent::OVER,
+                    }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth24Plus,
+                depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::Less,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let hud_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("keel-hud-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        multisampled: false,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let hud_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("keel-hud-sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let pipeline_layout_hud = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("keel-hud-layout"),
+            bind_group_layouts: &[&hud_bgl],
+            push_constant_ranges: &[],
+        });
         let pipeline_hud = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("keel-hud-pipeline"),
             layout: Some(&pipeline_layout_hud),
             vertex: wgpu::VertexState {
                 module: &shader_hud,
                 entry_point: Some("vs_main"),
-                buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<HudVertex>() as wgpu::BufferAddress,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &[
-                        wgpu::VertexAttribute {
-                            offset: 0,
-                            shader_location: 0,
-                            format: wgpu::VertexFormat::Float32x2,
-                        },
-                        wgpu::VertexAttribute {
-                            offset: 8,
-                            shader_location: 1,
-                            format: wgpu::VertexFormat::Float32x4,
-                        },
-                    ],
-                }],
+                buffers: &[],
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             },
             fragment: Some(wgpu::FragmentState {
@@ -419,17 +567,21 @@ impl KeelRenderer {
                 })],
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                ..Default::default()
-            },
+            primitive: wgpu::PrimitiveState::default(),
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
             multiview: None,
             cache: None,
         });
 
-        let meshes = upload_world_meshes(&device, world);
+        let meshes = upload_world_meshes(&device, &queue, &mat_bgl, &mat_sampler, world);
+        let fx_verts = build_volumetric_shafts(world);
+        let fx_vertex_count = fx_verts.len() as u32;
+        let fx_vertex_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("keel-fx-vbo"),
+            contents: bytemuck::cast_slice(&fx_verts),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
 
         let dynamic_instance_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("keel-dyn-instances"),
@@ -438,26 +590,25 @@ impl KeelRenderer {
             mapped_at_creation: false,
         });
 
-        let hud_capacity = 24_000usize;
-        let hud_vertex_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("keel-hud-vbo"),
-            size: (std::mem::size_of::<HudVertex>() * hud_capacity) as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
+        let (hud_tex, hud_bg) = create_hud_texture(&device, &hud_bgl, &hud_sampler, width, height);
         let depth_view = create_depth_view(&device, width, height);
 
         Self {
             device,
             queue,
             pipeline_3d,
+            pipeline_fx,
             pipeline_hud,
             camera_buf,
             camera_bind_group,
             dynamic_instance_buf,
-            hud_vertex_buf,
-            hud_capacity,
+            fx_vertex_buf,
+            fx_vertex_count,
+            hud_bgl,
+            hud_sampler,
+            hud_tex,
+            hud_bg,
+            hud_canvas: CairoHudCanvas::new(width, height),
             meshes,
             depth_view,
             width,
@@ -485,6 +636,10 @@ impl KeelRenderer {
             self.width = w;
             self.height = h;
             self.depth_view = create_depth_view(&self.device, w, h);
+            let (tex, bg) = create_hud_texture(&self.device, &self.hud_bgl, &self.hud_sampler, w, h);
+            self.hud_tex = tex;
+            self.hud_bg = bg;
+            self.hud_canvas.resize(w, h);
         }
     }
 
@@ -492,15 +647,14 @@ impl KeelRenderer {
         let progress = session.active_progress();
         let frame = session.world.track.sample_frame(progress);
 
-        let boost_active = session.engine.boost_active_ms > 0;
-        let fov_deg = if boost_active { 72.0f32 } else { 60.0f32 };
+        let fov_deg = 54.0 + session.boost_fov_blend * 10.0;
         let aspect = self.width as f32 / self.height as f32;
 
-        // Third-person chase camera behind & slightly above the sculpted submarine
-        let cam_pos = frame.position - frame.forward * 9.5 + frame.up * 3.1;
-        let cam_target = frame.position + frame.forward * 14.0 + frame.up * 0.4;
+        // Astra chase camera: 18° above stern, hull ~38% of portrait width
+        let cam_pos = frame.position - frame.forward * 8.8 + frame.up * 2.9;
+        let cam_target = frame.position + frame.forward * 14.5 + frame.up * 0.25;
         let view = Mat4::look_at_rh(cam_pos, cam_target, Vec3::Y);
-        let proj = Mat4::perspective_rh(fov_deg.to_radians(), aspect, 0.25, 280.0);
+        let proj = Mat4::perspective_rh(fov_deg.to_radians(), aspect, 0.25, 320.0);
         let view_proj = proj * view;
 
         let fog = lerp_rgb(
@@ -508,52 +662,65 @@ impl KeelRenderer {
             session.skin.abyss_water_color,
             progress,
         );
-        let fog_density = 0.0085 + progress * 0.0075;
+        let sky_fog = [
+            (fog[0] * 1.45 + 0.02).min(0.32),
+            (fog[1] * 1.55 + 0.06).min(0.55),
+            (fog[2] * 1.45 + 0.10).min(0.68),
+        ];
+        let caustic_strength = (1.0 - progress * 0.72).clamp(0.18, 1.0);
+        let fog_density = 0.0085 + progress * 0.0055;
 
         let ubo = CameraUniform {
             view_proj: view_proj.to_cols_array_2d(),
-            camera_pos: [cam_pos.x, cam_pos.y, cam_pos.z, 1.0],
-            fog_color: [fog[0], fog[1], fog[2], 1.0],
-            light_dir_and_density: [0.22, 0.96, 0.16, fog_density],
+            camera_pos: [cam_pos.x, cam_pos.y, cam_pos.z, session.elapsed_wall_sec],
+            fog_color: [fog[0], fog[1], fog[2], caustic_strength],
+            sky_fog_color: [sky_fog[0], sky_fog[1], sky_fog[2], fog_density],
+            light_dir_boost: [0.22, 0.96, 0.16, session.boost_fov_blend],
         };
         self.queue.write_buffer(&self.camera_buf, 0, bytemuck::bytes_of(&ubo));
 
-        // Hero submarine + spinning rear propeller + turbo boost plume
+        // Hero submarine + spinning twin impellers + boost wake
         let sub_model = frame.model_matrix(Vec3::ONE);
-        let prop_local = Mat4::from_translation(Vec3::new(0.0, 0.0, -2.35))
-            * Mat4::from_rotation_z(session.prop_angle_rad);
-        let prop_model = sub_model * prop_local;
+        let rotor_model = sub_model * Mat4::from_rotation_z(session.prop_angle_rad);
+        let boost_active = session.engine.boost_active_ms > 0;
         let plume_scale = if boost_active {
-            Vec3::new(1.25, 1.25, 1.75)
+            Vec3::new(1.15, 1.15, 1.75)
         } else if session.current_rpm_x10 > 200 {
-            Vec3::new(0.55, 0.55, 0.65)
+            Vec3::new(0.45, 0.45, 0.55)
         } else {
             Vec3::ZERO
         };
         let plume_model = sub_model * Mat4::from_scale(plume_scale);
 
         let dyn_instances = [
-            InstanceRaw {
-                model: sub_model.to_cols_array_2d(),
-            },
-            InstanceRaw {
-                model: prop_model.to_cols_array_2d(),
-            },
-            InstanceRaw {
-                model: plume_model.to_cols_array_2d(),
-            },
+            InstanceRaw { model: sub_model.to_cols_array_2d() },
+            InstanceRaw { model: rotor_model.to_cols_array_2d() },
+            InstanceRaw { model: plume_model.to_cols_array_2d() },
         ];
         self.queue
             .write_buffer(&self.dynamic_instance_buf, 0, bytemuck::cast_slice(&dyn_instances));
 
-        // Build crisp HUD overlay
-        let hud_verts = build_hud_overlay(session, self.width, self.height);
-        let hud_count = hud_verts.len().min(self.hud_capacity);
-        if hud_count > 0 {
-            self.queue.write_buffer(
-                &self.hud_vertex_buf,
-                0,
-                bytemuck::cast_slice(&hud_verts[..hud_count]),
+        // Update crisp native Cairo Arabic RTL + English HUD texture if changed
+        let snap = build_hud_snapshot(session, self.width, self.height);
+        if let Some(rgba) = self.hud_canvas.update(&snap) {
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.hud_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                rgba,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(self.width * 4),
+                    rows_per_image: Some(self.height),
+                },
+                wgpu::Extent3d {
+                    width: self.width,
+                    height: self.height,
+                    depth_or_array_layers: 1,
+                },
             );
         }
 
@@ -565,7 +732,7 @@ impl KeelRenderer {
 
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("keel-3d-pass"),
+                label: Some("keel-3d-pbr-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: target_view,
                     resolve_target: None,
@@ -594,12 +761,12 @@ impl KeelRenderer {
             pass.set_pipeline(&self.pipeline_3d);
             pass.set_bind_group(0, &self.camera_bind_group, &[]);
 
-            // Draw all instanced world props (under 10 draw calls total!)
             for mesh in &self.meshes {
                 if let Some((inst_buf, inst_count)) = &mesh.static_instances
                     && *inst_count > 0
                     && mesh.index_count > 0
                 {
+                    pass.set_bind_group(1, &mesh.material_bg, &[]);
                     pass.set_vertex_buffer(0, mesh.vertex_buf.slice(..));
                     pass.set_vertex_buffer(1, inst_buf.slice(..));
                     pass.set_index_buffer(mesh.index_buf.slice(..), wgpu::IndexFormat::Uint32);
@@ -607,31 +774,35 @@ impl KeelRenderer {
                 }
             }
 
-            // Draw dynamic hero submarine, propeller, and thruster plume
             let inst_stride = std::mem::size_of::<InstanceRaw>() as u64;
-            for (slot, mesh_id) in [
-                (0u64, session.world.sub_mesh_id),
-                (1u64, session.world.prop_mesh_id),
-                (2u64, session.world.plume_mesh_id),
-            ] {
-                if let Some(mesh) = self.meshes.get(mesh_id)
-                    && mesh.index_count > 0
-                {
-                    pass.set_vertex_buffer(0, mesh.vertex_buf.slice(..));
-                    pass.set_vertex_buffer(
-                        1,
-                        self.dynamic_instance_buf
-                            .slice((slot * inst_stride)..((slot + 1) * inst_stride)),
-                    );
-                    pass.set_index_buffer(mesh.index_buf.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(0..mesh.index_count, 0, 0..1);
-                }
+            for &mesh_id in &session.world.sub_mesh_ids {
+                draw_dynamic_mesh(&mut pass, &self.meshes, mesh_id, &self.dynamic_instance_buf, 0, inst_stride);
+            }
+            for &mesh_id in &session.world.rotor_mesh_ids {
+                draw_dynamic_mesh(&mut pass, &self.meshes, mesh_id, &self.dynamic_instance_buf, 1, inst_stride);
+            }
+            draw_dynamic_mesh(
+                &mut pass,
+                &self.meshes,
+                session.world.plume_mesh_id,
+                &self.dynamic_instance_buf,
+                2,
+                inst_stride,
+            );
+
+            // Volumetric underwater light shafts
+            if self.fx_vertex_count > 0 {
+                pass.set_pipeline(&self.pipeline_fx);
+                pass.set_bind_group(0, &self.camera_bind_group, &[]);
+                pass.set_vertex_buffer(0, self.fx_vertex_buf.slice(..));
+                pass.draw(0..self.fx_vertex_count, 0..1);
             }
         }
 
-        if hud_count > 0 {
+        // Single-draw crisp native 4K Cairo RTL HUD overlay
+        {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("keel-hud-pass"),
+                label: Some("keel-hud-cairo-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: target_view,
                     resolve_target: None,
@@ -645,8 +816,8 @@ impl KeelRenderer {
                 occlusion_query_set: None,
             });
             pass.set_pipeline(&self.pipeline_hud);
-            pass.set_vertex_buffer(0, self.hud_vertex_buf.slice(..));
-            pass.draw(0..hud_count as u32, 0..1);
+            pass.set_bind_group(0, &self.hud_bg, &[]);
+            pass.draw(0..3, 0..1);
         }
 
         self.queue.submit(std::iter::once(encoder.finish()));
@@ -679,11 +850,7 @@ impl KeelRenderer {
 
         let tex = renderer.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("keel-offscreen-color"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -694,8 +861,7 @@ impl KeelRenderer {
         let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
         renderer.render_to_view(&view, session);
 
-        let bytes_per_pixel = 4u32;
-        let unpadded_row = width * bytes_per_pixel;
+        let unpadded_row = width * 4;
         let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let padded_row = unpadded_row.div_ceil(align) * align;
 
@@ -726,11 +892,7 @@ impl KeelRenderer {
                     rows_per_image: Some(height),
                 },
             },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
         );
         renderer.queue.submit(std::iter::once(encoder.finish()));
 
@@ -770,128 +932,112 @@ impl KeelRenderer {
     }
 }
 
-fn build_hud_overlay(session: &KeelSession, width: u32, height: u32) -> Vec<HudVertex> {
-    let mut hud = HudBuilder::new(width, height);
-    let scale = (width as f32 / 180.0).clamp(2.2, 12.0);
-    let accent = [
-        session.skin.accent_color[0],
-        session.skin.accent_color[1],
-        session.skin.accent_color[2],
-        0.95,
-    ];
-    let glow = [
-        session.skin.glow_color[0],
-        session.skin.glow_color[1],
-        session.skin.glow_color[2],
-        1.0,
-    ];
-    let panel = [0.02, 0.07, 0.14, 0.72];
-    let white = [0.96, 0.99, 1.0, 1.0];
-
-    // Top banner (Brand + Zone + Language badge)
-    hud.rect_norm(0.04, 0.025, 0.92, 0.085, panel);
-    hud.rect_norm(0.04, 0.025, 0.92, 0.005, accent);
-    let zone_idx = session.engine.zone_index(session.skin.zones.len().max(1));
-    let zone_en = session.skin.zone_label(zone_idx, Language::En);
-    hud.text_norm(&session.skin.brand_en, 0.07, 0.042, scale * 0.9, accent);
-    hud.text_norm(zone_en, 0.07, 0.076, scale * 1.05, white);
-    let (lang_tag, lang_x) = match session.language {
-        Language::En => ("EN", 0.84),
-        Language::Ar => ("AR-RTL", 0.72),
-    };
-    hud.text_norm(lang_tag, lang_x, 0.044, scale * 0.85, glow);
-
-    // Depth progress bar right under top banner
-    let prog = session.active_progress();
-    hud.rect_norm(0.04, 0.12, 0.92, 0.016, [0.05, 0.14, 0.24, 0.82]);
-    hud.rect_norm(0.04, 0.12, 0.92 * prog, 0.016, glow);
-
-    // State-specific center banner
-    match session.engine.state {
-        RideState::Attract => {
-            hud.rect_norm(0.08, 0.36, 0.84, 0.20, [0.01, 0.06, 0.13, 0.78]);
-            hud.rect_norm(0.08, 0.36, 0.84, 0.006, glow);
-            hud.text_norm(&session.skin.title_en, 0.14, 0.40, scale * 1.65, white);
-            hud.text_norm(&session.skin.subtitle_en, 0.14, 0.48, scale * 1.15, glow);
-        }
-        RideState::WakeWait => {
-            hud.rect_norm(0.08, 0.40, 0.84, 0.14, [0.08, 0.06, 0.02, 0.82]);
-            hud.text_norm("PEDAL TO WAKE SENSOR", 0.14, 0.45, scale * 1.1, [1.0, 0.86, 0.24, 1.0]);
-        }
-        RideState::Countdown => {
-            let secs = (session.countdown_ms / 800) + 1;
-            hud.rect_norm(0.32, 0.38, 0.36, 0.16, panel);
-            hud.text_norm(&format!("DIVE {secs}"), 0.38, 0.43, scale * 1.8, glow);
-        }
-        RideState::Finish => {
-            hud.rect_norm(0.08, 0.30, 0.84, 0.32, [0.01, 0.08, 0.16, 0.86]);
-            hud.rect_norm(0.08, 0.30, 0.84, 0.008, [1.0, 0.82, 0.22, 1.0]);
-            hud.text_norm("VAULT REACHED!", 0.16, 0.34, scale * 1.5, [1.0, 0.86, 0.26, 1.0]);
-            let sec = session.engine.elapsed_ms as f32 * 0.001;
-            let rank = session.engine.last_finish_rank.unwrap_or(1);
-            hud.text_norm(&format!("TIME {sec:.2}S"), 0.16, 0.43, scale * 1.35, white);
-            hud.text_norm(&format!("RANK #{rank}"), 0.16, 0.51, scale * 1.25, glow);
-        }
-        RideState::Ride => {}
+fn draw_dynamic_mesh<'a>(
+    pass: &mut wgpu::RenderPass<'a>,
+    meshes: &'a [GpuMesh],
+    mesh_id: usize,
+    dyn_buf: &'a wgpu::Buffer,
+    slot: u64,
+    stride: u64,
+) {
+    if let Some(mesh) = meshes.get(mesh_id)
+        && mesh.index_count > 0
+    {
+        pass.set_bind_group(1, &mesh.material_bg, &[]);
+        pass.set_vertex_buffer(0, mesh.vertex_buf.slice(..));
+        pass.set_vertex_buffer(1, dyn_buf.slice((slot * stride)..((slot + 1) * stride)));
+        pass.set_index_buffer(mesh.index_buf.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(0..mesh.index_count, 0, 0..1);
     }
-
-    // Bottom telemetry dock (Speed, Turbo Boost Gauge, Sensor Status)
-    hud.rect_norm(0.04, 0.84, 0.92, 0.13, panel);
-    hud.rect_norm(0.04, 0.84, 0.92, 0.005, accent);
-    let kmh = session.engine.speed_kmh().round() as u32;
-    let depth_m = (prog * 1200.0).round() as u32;
-    hud.text_norm(&format!("{kmh:02} KMH"), 0.08, 0.865, scale * 1.35, white);
-    hud.text_norm(&format!("DEPTH {depth_m:04}M"), 0.50, 0.865, scale * 1.15, accent);
-
-    // Boost charge bar
-    let charge_frac = (session.engine.boost_charge as f32 / 1000.0).clamp(0.0, 1.0);
-    let boost_col = if session.engine.boost_active_ms > 0 {
-        [1.0, 0.82, 0.20, 1.0]
-    } else if charge_frac >= 1.0 {
-        glow
-    } else {
-        accent
-    };
-    hud.rect_norm(0.08, 0.915, 0.84, 0.018, [0.05, 0.12, 0.20, 0.9]);
-    hud.rect_norm(0.08, 0.915, 0.84 * charge_frac, 0.018, boost_col);
-
-    let sensor_label = match session.sensor_state {
-        SensorState::Connected => format!("BLE {}", session.sensor_name),
-        SensorState::Searching => "BLE SEARCHING".to_string(),
-        SensorState::Connecting => "BLE CONNECTING".to_string(),
-        SensorState::Sleeping => "BLE SLEEPING".to_string(),
-        SensorState::Off => "BLE OFF".to_string(),
-    };
-    hud.text_norm(&sensor_label, 0.08, 0.945, scale * 0.72, [0.72, 0.86, 0.94, 0.9]);
-
-    if session.staff_menu_open {
-        hud.rect_norm(0.10, 0.20, 0.80, 0.22, [0.06, 0.02, 0.10, 0.92]);
-        hud.text_norm("STAFF MENU", 0.16, 0.23, scale * 1.3, [1.0, 0.82, 0.22, 1.0]);
-        hud.text_norm(
-            &format!("RIDES: {}", session.engine.completed_rides),
-            0.16,
-            0.29,
-            scale * 0.95,
-            white,
-        );
-        hud.text_norm(
-            &format!("PRIZE LEFT: {}", session.engine.prize.left_for_slot(session.engine.stocked)),
-            0.16,
-            0.34,
-            scale * 0.95,
-            glow,
-        );
-    }
-
-    hud.vertices
 }
 
-fn upload_world_meshes(device: &wgpu::Device, world: &WorldScene) -> Vec<GpuMesh> {
+fn build_hud_snapshot(session: &KeelSession, width: u32, height: u32) -> HudSnapshot {
+    let prog = session.active_progress();
+    let zone_idx = session.engine.zone_index(session.skin.zones.len().max(1));
+    let is_ar = session.language == Language::Ar;
+    HudSnapshot {
+        width,
+        height,
+        language: session.language,
+        state: session.engine.state,
+        brand: if is_ar {
+            session.skin.brand_ar.clone()
+        } else {
+            session.skin.brand_en.clone()
+        },
+        title: if is_ar {
+            session.skin.title_ar.clone()
+        } else {
+            session.skin.title_en.clone()
+        },
+        subtitle: if is_ar {
+            session.skin.subtitle_ar.clone()
+        } else {
+            session.skin.subtitle_en.clone()
+        },
+        zone_label: session.skin.zone_label(zone_idx, session.language).to_string(),
+        kmh: session.engine.speed_kmh().round() as u32,
+        depth_m: (prog * 1200.0).round() as u32,
+        progress_milli: (prog * 1000.0).round() as u32,
+        boost_charge_pct: ((session.engine.boost_charge * 100) / 1000) as u32,
+        boost_active: session.engine.boost_active_ms > 0,
+        boosts_left: session.engine.max_boosts.saturating_sub(session.engine.boosts_used) as u32,
+        countdown_sec: ((session.countdown_ms / 800) + 1) as u32,
+        finish_cs: (session.engine.elapsed_ms / 10) as u32,
+        rank: session.engine.last_finish_rank.unwrap_or(1) as u32,
+        sensor_label: format_sensor_label(session.sensor_state, &session.sensor_name, session.language),
+        staff_open: session.staff_menu_open,
+        rides_count: session.engine.completed_rides,
+        prize_left: session.engine.prize.left_for_slot(session.engine.stocked),
+    }
+}
+
+fn build_volumetric_shafts(world: &WorldScene) -> Vec<FxVertex> {
+    let mut verts = Vec::new();
+    let shafts = 18usize;
+    for i in 0..shafts {
+        let t = (i as f32 + 0.5) / shafts as f32;
+        let frame = world.track.sample_frame(t);
+        let side = if i % 2 == 0 { -4.5 } else { 4.5 };
+        let top = frame.position + frame.right * (side + 2.5) + Vec3::Y * 22.0;
+        let bot = frame.position + frame.right * (side - 3.5) - Vec3::Y * 14.0;
+        let half_top = frame.right * 2.2;
+        let half_bot = frame.right * 5.2;
+        let alpha = (0.14 * (1.0 - t * 0.55)).max(0.03);
+        let col = [0.42, 0.78, 0.96, alpha];
+
+        let p0 = (top - half_top).to_array();
+        let p1 = (top + half_top).to_array();
+        let p2 = (bot + half_bot).to_array();
+        let p3 = (bot - half_bot).to_array();
+        verts.extend_from_slice(&[
+            FxVertex { pos: p0, uv: [0.0, 0.0], color: col },
+            FxVertex { pos: p1, uv: [1.0, 0.0], color: col },
+            FxVertex { pos: p2, uv: [1.0, 1.0], color: col },
+            FxVertex { pos: p0, uv: [0.0, 0.0], color: col },
+            FxVertex { pos: p2, uv: [1.0, 1.0], color: col },
+            FxVertex { pos: p3, uv: [0.0, 1.0], color: col },
+        ]);
+    }
+    verts
+}
+
+fn upload_world_meshes(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    mat_bgl: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    world: &WorldScene,
+) -> Vec<GpuMesh> {
+    let default_white = TextureData::solid([255, 255, 255, 255]);
+    let default_normal = TextureData::solid([128, 128, 255, 255]);
+    let default_black = TextureData::solid([0, 0, 0, 255]);
+
     world
         .meshes
         .iter()
         .enumerate()
-        .map(|(mesh_id, mesh)| {
+        .map(|(mesh_id, prim)| {
             let instances: Vec<InstanceRaw> = world
                 .static_instances
                 .iter()
@@ -900,22 +1046,96 @@ fn upload_world_meshes(device: &wgpu::Device, world: &WorldScene) -> Vec<GpuMesh
                     model: inst.model.to_cols_array_2d(),
                 })
                 .collect();
-            upload_single_mesh(device, mesh, &instances)
+            upload_single_pbr_mesh(
+                device,
+                queue,
+                mat_bgl,
+                sampler,
+                prim,
+                &instances,
+                &default_white,
+                &default_normal,
+                &default_black,
+            )
         })
         .collect()
 }
 
-fn upload_single_mesh(device: &wgpu::Device, mesh: &MeshData, instances: &[InstanceRaw]) -> GpuMesh {
+#[allow(clippy::too_many_arguments)]
+fn upload_single_pbr_mesh(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    mat_bgl: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    prim: &PbrPrimitiveMesh,
+    instances: &[InstanceRaw],
+    default_white: &TextureData,
+    default_normal: &TextureData,
+    default_black: &TextureData,
+) -> GpuMesh {
     let vertex_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("keel-mesh-vbo"),
-        contents: bytemuck::cast_slice(&mesh.vertices),
+        contents: bytemuck::cast_slice(&prim.mesh.vertices),
         usage: wgpu::BufferUsages::VERTEX,
     });
     let index_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("keel-mesh-ibo"),
-        contents: bytemuck::cast_slice(&mesh.indices),
+        contents: bytemuck::cast_slice(&prim.mesh.indices),
         usage: wgpu::BufferUsages::INDEX,
     });
+
+    let base_view = upload_texture(
+        device,
+        queue,
+        prim.material.base_color_tex.as_ref().unwrap_or(default_white),
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+    );
+    let norm_view = upload_texture(
+        device,
+        queue,
+        prim.material.normal_tex.as_ref().unwrap_or(default_normal),
+        wgpu::TextureFormat::Rgba8Unorm,
+    );
+    let emis_view = upload_texture(
+        device,
+        queue,
+        prim.material.emissive_tex.as_ref().unwrap_or(default_black),
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+    );
+
+    let mat_ubo = MaterialUniform {
+        base_color: prim.material.base_color_factor,
+        emissive_and_metal: [
+            prim.material.emissive_factor[0],
+            prim.material.emissive_factor[1],
+            prim.material.emissive_factor[2],
+            prim.material.metallic_factor,
+        ],
+        roughness_and_flags: [
+            prim.material.roughness_factor,
+            if prim.material.normal_tex.is_some() { 1.0 } else { 0.0 },
+            if prim.material.emissive_tex.is_some() { 1.0 } else { 0.0 },
+            0.0,
+        ],
+    };
+    let mat_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("keel-mat-ubo"),
+        contents: bytemuck::bytes_of(&mat_ubo),
+        usage: wgpu::BufferUsages::UNIFORM,
+    });
+
+    let material_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("keel-mat-bg"),
+        layout: mat_bgl,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: mat_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&base_view) },
+            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&norm_view) },
+            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&emis_view) },
+            wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(sampler) },
+        ],
+    });
+
     let static_instances = if instances.is_empty() {
         None
     } else {
@@ -926,22 +1146,91 @@ fn upload_single_mesh(device: &wgpu::Device, mesh: &MeshData, instances: &[Insta
         });
         Some((buf, instances.len() as u32))
     };
+
     GpuMesh {
         vertex_buf,
         index_buf,
-        index_count: mesh.indices.len() as u32,
+        index_count: prim.mesh.indices.len() as u32,
+        material_bg,
         static_instances,
     }
+}
+
+fn upload_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    data: &TextureData,
+    format: wgpu::TextureFormat,
+) -> wgpu::TextureView {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("keel-pbr-tex"),
+        size: wgpu::Extent3d {
+            width: data.width.max(1),
+            height: data.height.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &data.rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(data.width.max(1) * 4),
+            rows_per_image: Some(data.height.max(1)),
+        },
+        wgpu::Extent3d {
+            width: data.width.max(1),
+            height: data.height.max(1),
+            depth_or_array_layers: 1,
+        },
+    );
+    tex.create_view(&wgpu::TextureViewDescriptor::default())
+}
+
+fn create_hud_texture(
+    device: &wgpu::Device,
+    hud_bgl: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    width: u32,
+    height: u32,
+) -> (wgpu::Texture, wgpu::BindGroup) {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("keel-hud-rgba"),
+        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("keel-hud-bg"),
+        layout: hud_bgl,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
+        ],
+    });
+    (tex, bg)
 }
 
 fn create_depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("keel-depth"),
-        size: wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
+        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -974,10 +1263,10 @@ mod tests {
         for i in 1..=20 {
             session.tick(i * 100);
         }
-        let out = std::env::temp_dir().join("keel-render-smoke-test.png");
+        let out = std::env::temp_dir().join("keel-render-pbr-smoke.png");
         KeelRenderer::render_headless_png(&session, 270, 480, &out).unwrap();
         let meta = std::fs::metadata(&out).unwrap();
-        assert!(meta.len() > 2_000, "PNG should contain real 3D geometry + HUD");
+        assert!(meta.len() > 2_000, "PNG should contain real PBR geometry + Cairo HUD");
         let _ = std::fs::remove_file(&out);
     }
 

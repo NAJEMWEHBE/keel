@@ -3,6 +3,7 @@ use crate::renderer::{
     BUTTON_STAFF_MENU,
 };
 use keel_core::SkinPack;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 use winit::application::ApplicationHandler;
@@ -18,6 +19,7 @@ pub struct DesktopConfig {
     pub height: u32,
     pub autopedal_rpm_x10: u64,
     pub skin: SkinPack,
+    pub models_dir: Option<PathBuf>,
 }
 
 impl Default for DesktopConfig {
@@ -28,6 +30,7 @@ impl Default for DesktopConfig {
             height: 960,
             autopedal_rpm_x10: 0,
             skin: SkinPack::default(),
+            models_dir: None,
         }
     }
 }
@@ -183,7 +186,7 @@ impl ApplicationHandler for DesktopApp {
 }
 
 pub fn run_desktop(cfg: DesktopConfig) -> Result<(), String> {
-    let mut session = KeelSession::new(cfg.skin.clone());
+    let mut session = KeelSession::with_assets(cfg.skin.clone(), cfg.models_dir.as_deref());
     session.autopedal_rpm_x10 = cfg.autopedal_rpm_x10;
     let event_loop = EventLoop::new().map_err(|e| format!("event loop error: {e}"))?;
     let mut app = DesktopApp {
