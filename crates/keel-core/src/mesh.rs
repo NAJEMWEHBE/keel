@@ -437,13 +437,12 @@ impl MeshData {
             glow_color[1] * 0.5 + 0.42,
             glow_color[2] * 0.5 + 0.50,
         ];
-        // (z, inner radius, ring width, fade)
-        const RINGS: [(f32, f32, f32, f32); 5] = [
-            (-1.96, 0.19, 0.075, 1.00),
-            (-2.12, 0.20, 0.07, 0.80),
-            (-2.30, 0.21, 0.065, 0.62),
-            (-2.50, 0.22, 0.06, 0.45),
-            (-2.72, 0.23, 0.055, 0.30),
+        // (z, inner radius, ring width, fade) — seated inside the twin duct nozzles (z = -2.25..=-1.75)
+        const RINGS: [(f32, f32, f32, f32); 4] = [
+            (-1.78, 0.21, 0.065, 1.00),
+            (-1.94, 0.20, 0.062, 0.82),
+            (-2.10, 0.195, 0.058, 0.64),
+            (-2.24, 0.19, 0.055, 0.48),
         ];
         let segs = 28usize;
         let cy = -0.10f32;
@@ -636,6 +635,11 @@ mod tests {
             let r = (dx * dx + dy * dy).sqrt();
             assert!(r >= 0.18, "rings leave the duct core open");
             assert!(r <= 0.32, "halo rings hug the duct instead of flaring past it");
+            assert!(
+                v.position[2] >= -2.26 && v.position[2] <= -1.70,
+                "halo rings stay seated inside the rear duct lip (z={})",
+                v.position[2]
+            );
         }
         let amber = m.vertices.iter().any(|v| v.color[0] > v.color[2] + 0.5);
         let cyan = m.vertices.iter().any(|v| v.color[2] > v.color[0] + 0.3);
