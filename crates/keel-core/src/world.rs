@@ -1,4 +1,5 @@
-use crate::{MeshData, PbrMaterialData, PbrPrimitiveMesh, SkinPack, SplineTrack};
+use crate::scene::SCENE_FILE;
+use crate::{MeshData, PbrMaterialData, PbrPrimitiveMesh, Scene, SkinPack, SplineTrack};
 use glam::{Mat4, Vec3};
 use std::collections::HashMap;
 use std::path::Path;
@@ -11,17 +12,9 @@ pub const DIVE_ZONE_GLBS: [&str; 5] = [
     "leviathan.glb",
     "vault.glb",
 ];
-/// The zone repeated in every slot whose own `.glb` is missing.
-pub const FALLBACK_ZONE_GLB: &str = "cathedral.glb";
 /// Each zone `.glb` covers local `z = -15..115` m around `(0, 0, z)`.
 pub const ZONE_LOCAL_Z_MIN: f32 = -15.0;
 pub const ZONE_LOCAL_Z_MAX: f32 = 115.0;
-/// Zone `i` is placed at `z = i * 115` m, so neighbours overlap by 15 m.
-pub const ZONE_SPACING_M: f32 = 115.0;
-/// The full 5-zone corridor: `5 * 115 = 575` m.
-pub const DIVE_CORRIDOR_LENGTH_M: f32 = ZONE_SPACING_M * DIVE_ZONE_GLBS.len() as f32;
-/// Spline segments of the corridor (a multiple of 5: boundaries on knots).
-const CORRIDOR_SEGMENTS: usize = 25;
 /// Name recorded for a slot filled with procedural rock.
 pub const PROCEDURAL_ZONE: &str = "procedural";
 
@@ -38,13 +31,13 @@ pub struct RotorMeshRef {
     pub spin_dir: f32,
 }
 
-/// One placed zone of the dive corridor.
+/// One placed model of the scene.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ZoneSlot {
-    /// 0 Surface, 1 Kelp, 2 Cathedral, 3 Leviathan, 4 Vault.
+    /// Its place in the scene's list. In the ocean, 0 Surface to 4 Vault.
     pub index: usize,
     /// The `.glb` this slot asked for.
-    pub requested: &'static str,
+    pub requested: String,
     /// What fills it: a `.glb` file name, or [`PROCEDURAL_ZONE`].
     pub source: String,
     /// World offset of the zone's local origin.
@@ -54,96 +47,19 @@ pub struct ZoneSlot {
 
 #[derive(Debug, Clone)]
 pub struct WorldScene {
+    /// The course, colours and light this world was built from.
+    pub scene: Scene,
+    /// Why the folder's own scene file was not used, if it was refused.
+    pub problem: Option<String>,
     pub track: SplineTrack,
     pub meshes: Vec<PbrPrimitiveMesh>,
     pub static_instances: Vec<SceneInstance>,
     pub sub_mesh_ids: Vec<usize>,
     pub rotor_meshes: Vec<RotorMeshRef>,
     pub plume_mesh_id: usize,
-    /// The sculpted zones placed along the corridor (empty for the
-    /// procedural canyon fallback).
+    /// The models placed along the course (empty for the procedural canyon
+    /// fallback).
     pub zones: Vec<ZoneSlot>,
-}
-
-/// Underwater look of one point of the dive (see [`zone_tint`]).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ZoneTint {
-    /// Deep fog colour (looking level or down).
-    pub fog: [f32; 3],
-    /// Upper water scatter (looking up toward the light).
-    pub sky: [f32; 3],
-    /// Warm glow rising from the depths (zero until the vault).
-    pub depth_glow: [f32; 3],
-    /// Overhead volumetric light shaft strength (0..=1.2).
-    pub shaft_strength: f32,
-}
-
-/// Zone palettes at each zone's centre, in dive order.
-const ZONE_TINTS: [ZoneTint; 5] = [
-    // Surface: sunlit turquoise.
-    ZoneTint {
-        fog: [0.030, 0.300, 0.360],
-        sky: [0.110, 0.540, 0.600],
-        depth_glow: [0.0, 0.0, 0.0],
-        shaft_strength: 1.05,
-    },
-    // Kelp: deep teal.
-    ZoneTint {
-        fog: [0.018, 0.190, 0.190],
-        sky: [0.060, 0.360, 0.340],
-        depth_glow: [0.0, 0.0, 0.0],
-        shaft_strength: 0.85,
-    },
-    // Cathedral: cobalt with strong overhead shafts.
-    ZoneTint {
-        fog: [0.010, 0.055, 0.165],
-        sky: [0.040, 0.165, 0.380],
-        depth_glow: [0.0, 0.0, 0.0],
-        shaft_strength: 1.20,
-    },
-    // Leviathan: midnight indigo.
-    ZoneTint {
-        fog: [0.012, 0.014, 0.070],
-        sky: [0.040, 0.050, 0.185],
-        depth_glow: [0.020, 0.010, 0.0],
-        shaft_strength: 0.45,
-    },
-    // Vault: basalt navy with a warm amber depth glow.
-    ZoneTint {
-        fog: [0.008, 0.018, 0.045],
-        sky: [0.028, 0.060, 0.120],
-        depth_glow: [0.520, 0.280, 0.070],
-        shaft_strength: 0.28,
-    },
-];
-
-fn mix3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
-    [
-        a[0] + (b[0] - a[0]) * t,
-        a[1] + (b[1] - a[1]) * t,
-        a[2] + (b[2] - a[2]) * t,
-    ]
-}
-
-/// The underwater fog, scatter, depth glow and shaft strength at dive
-/// `progress` (0..=1). Each zone's palette holds at its centre
-/// (`0.1, 0.3, 0.5, 0.7, 0.9`) and blends smoothly (smoothstep) into the
-/// next across the boundary, so there is never a hard colour cut.
-pub fn zone_tint(progress: f32) -> ZoneTint {
-    let n = ZONE_TINTS.len();
-    let width = 1.0 / n as f32;
-    let p = if progress.is_finite() { progress.clamp(0.0, 1.0) } else { 0.0 };
-    let pos = (p / width - 0.5).clamp(0.0, (n - 1) as f32);
-    let i = (pos.floor() as usize).min(n - 2);
-    let f = pos - i as f32;
-    let s = f * f * (3.0 - 2.0 * f);
-    let (a, b) = (ZONE_TINTS[i], ZONE_TINTS[i + 1]);
-    ZoneTint {
-        fog: mix3(a.fog, b.fog, s),
-        sky: mix3(a.sky, b.sky, s),
-        depth_glow: mix3(a.depth_glow, b.depth_glow, s),
-        shaft_strength: a.shaft_strength + (b.shaft_strength - a.shaft_strength) * s,
-    }
 }
 
 /// Which of the five zones dive `progress` is in (0.0–0.2 Surface, ...,
@@ -181,15 +97,14 @@ fn load_hero_sub(skin: &SkinPack, models_dir: Option<&Path>, meshes: &mut Vec<Pb
     ids
 }
 
+fn rotor_ref(mesh_id: usize, mesh: &MeshData) -> RotorMeshRef {
+    let pivot = mesh_centroid(mesh);
+    RotorMeshRef { mesh_id, pivot, spin_dir: if pivot.x < 0.0 { -1.0 } else { 1.0 } }
+}
+
 fn push_rotor_prims(prims: Vec<PbrPrimitiveMesh>, meshes: &mut Vec<PbrPrimitiveMesh>, out: &mut Vec<RotorMeshRef>) {
     for p in prims {
-        let pivot = mesh_centroid(&p.mesh);
-        let spin_dir = if pivot.x < 0.0 { -1.0 } else { 1.0 };
-        out.push(RotorMeshRef {
-            mesh_id: meshes.len(),
-            pivot,
-            spin_dir,
-        });
+        out.push(rotor_ref(meshes.len(), &p.mesh));
         meshes.push(p);
     }
 }
@@ -238,7 +153,55 @@ fn push_plume(skin: &SkinPack, meshes: &mut Vec<PbrPrimitiveMesh>) -> usize {
     id
 }
 
+/// Loads each `.glb` once and remembers where its meshes went.
+struct ModelShelf<'a> {
+    dir: Option<&'a Path>,
+    loaded: HashMap<String, Result<Vec<usize>, String>>,
+}
+
+impl ModelShelf<'_> {
+    fn load(&mut self, file: &str, meshes: &mut Vec<PbrPrimitiveMesh>) -> Result<Vec<usize>, String> {
+        if let Some(known) = self.loaded.get(file) {
+            return known.clone();
+        }
+        let prims = match self.dir {
+            Some(dir) => MeshData::load_gltf_pbr(&dir.join(file)),
+            None => Err("no models folder".into()),
+        };
+        let ids = prims.map_err(|e| format!("{file}: {e}")).and_then(|prims| {
+            if prims.is_empty() {
+                return Err(format!("{file}: no meshes inside"));
+            }
+            let start = meshes.len();
+            meshes.extend(prims);
+            Ok((start..meshes.len()).collect())
+        });
+        self.loaded.insert(file.to_string(), ids.clone());
+        ids
+    }
+}
+
 impl WorldScene {
+    /// The world of a models folder: its own `scene.json` if it has one, or
+    /// the built-in ocean. A scene file that cannot be used also gives the
+    /// ocean, with the reason in [`Self::problem`].
+    pub fn build_with_assets(skin: &SkinPack, models_dir: Option<&Path>) -> Self {
+        let own = models_dir.map(|dir| dir.join(SCENE_FILE)).filter(|file| file.exists()).map(|file| {
+            let json = std::fs::read_to_string(&file).map_err(|e| e.to_string())?;
+            Self::from_scene(skin, Scene::from_json_str(&json)?, models_dir)
+        });
+        match own {
+            Some(Ok(world)) => world,
+            Some(Err(e)) => Self { problem: Some(format!("{SCENE_FILE}: {e}")), ..Self::build_ocean(skin, models_dir) },
+            None => Self::build_ocean(skin, models_dir),
+        }
+    }
+
+    /// Builds a scene. Every model it names must load.
+    pub fn from_scene(skin: &SkinPack, scene: Scene, models_dir: Option<&Path>) -> Result<Self, String> {
+        Self::build(skin, scene, models_dir, true)
+    }
+
     /// Builds the sculpted deep-sea world from external `.glb` models when
     /// present.
     ///
@@ -251,92 +214,77 @@ impl WorldScene {
     /// A missing zone repeats `cathedral.glb`; a slot with neither gets a
     /// procedural rock segment of the same length. With no zone model at
     /// all (or no `models_dir`) the world is the curved procedural canyon.
-    pub fn build_with_assets(skin: &SkinPack, models_dir: Option<&Path>) -> Self {
+    fn build_ocean(skin: &SkinPack, models_dir: Option<&Path>) -> Self {
+        Self::build(skin, Scene::deep_sea(), models_dir, false).expect("the ocean fills its own gaps")
+    }
+
+    /// `strict` refuses a missing model. Otherwise rock fills the gap.
+    fn build(skin: &SkinPack, scene: Scene, models_dir: Option<&Path>, strict: bool) -> Result<Self, String> {
         let mut meshes: Vec<PbrPrimitiveMesh> = Vec::new();
-        let sub_mesh_ids = load_hero_sub(skin, models_dir, &mut meshes);
-        let rotor_meshes = load_rotors(skin, models_dir, &mut meshes);
+        let mut shelf = ModelShelf { dir: models_dir, loaded: HashMap::new() };
+        let sub_mesh_ids = match &scene.hero {
+            Some(file) => shelf.load(file, &mut meshes)?,
+            None => load_hero_sub(skin, models_dir, &mut meshes),
+        };
+        let rotor_meshes = match &scene.rotors {
+            Some(file) => {
+                let ids = shelf.load(file, &mut meshes)?;
+                ids.into_iter().map(|id| rotor_ref(id, &meshes[id].mesh)).collect()
+            }
+            // The built-in propeller belongs to the built-in submarine.
+            None if scene.hero.is_some() => Vec::new(),
+            None => load_rotors(skin, models_dir, &mut meshes),
+        };
         let plume_mesh_id = push_plume(skin, &mut meshes);
 
-        let mut loaded: HashMap<&'static str, Option<Vec<usize>>> = HashMap::new();
-        let mut load = |file: &'static str, meshes: &mut Vec<PbrPrimitiveMesh>| -> Option<Vec<usize>> {
-            loaded
-                .entry(file)
-                .or_insert_with(|| {
-                    let path = models_dir?.join(file);
-                    if !path.exists() {
-                        return None;
-                    }
-                    let prims = MeshData::load_gltf_pbr(&path).ok()?;
-                    if prims.is_empty() {
-                        return None;
-                    }
-                    let start = meshes.len();
-                    meshes.extend(prims);
-                    Some((start..meshes.len()).collect())
-                })
-                .clone()
-        };
-
-        let mut filled: Vec<Option<(String, Vec<usize>)>> = Vec::with_capacity(DIVE_ZONE_GLBS.len());
-        for &file in &DIVE_ZONE_GLBS {
-            let slot = load(file, &mut meshes)
-                .map(|ids| (file.to_string(), ids))
-                .or_else(|| load(FALLBACK_ZONE_GLB, &mut meshes).map(|ids| (FALLBACK_ZONE_GLB.to_string(), ids)));
-            filled.push(slot);
-        }
-
-        if filled.iter().all(Option::is_none) {
-            let track = SplineTrack::default_dive_track();
-            let canyon_mesh_id = meshes.len();
-            meshes.push(PbrPrimitiveMesh {
-                mesh: build_enclosed_canyon_mesh(&track, 80),
-                material: canyon_material(),
-            });
-            return Self {
-                track,
-                meshes,
-                static_instances: vec![SceneInstance {
-                    mesh_id: canyon_mesh_id,
-                    model: Mat4::IDENTITY,
-                }],
-                sub_mesh_ids,
-                rotor_meshes,
-                plume_mesh_id,
-                zones: Vec::new(),
-            };
-        }
-
-        let track = SplineTrack::straight_corridor(DIVE_CORRIDOR_LENGTH_M, CORRIDOR_SEGMENTS);
-        let mut procedural_id = None;
+        let mut zones = Vec::with_capacity(scene.models.len());
         let mut static_instances = Vec::new();
-        let mut zones = Vec::with_capacity(DIVE_ZONE_GLBS.len());
-        for (index, slot) in filled.into_iter().enumerate() {
-            let (source, mesh_ids) = slot.unwrap_or_else(|| {
-                let id = *procedural_id.get_or_insert_with(|| {
-                    let id = meshes.len();
-                    meshes.push(PbrPrimitiveMesh {
-                        mesh: build_enclosed_canyon_mesh(&zone_segment_track(), 10),
-                        material: canyon_material(),
-                    });
-                    id
-                });
-                (PROCEDURAL_ZONE.to_string(), vec![id])
+        let mut rock = None;
+        for (index, placed) in scene.models.iter().enumerate() {
+            let own = shelf.load(&placed.file, &mut meshes).map(|ids| (placed.file.clone(), ids));
+            let found = own.or_else(|missing| match &scene.stand_in {
+                Some(file) => shelf.load(file, &mut meshes).map(|ids| (file.clone(), ids)).map_err(|_| missing),
+                None => Err(missing),
             });
-            let origin = Vec3::new(0.0, 0.0, index as f32 * ZONE_SPACING_M);
-            let model = Mat4::from_translation(origin);
-            for &mesh_id in &mesh_ids {
-                static_instances.push(SceneInstance { mesh_id, model });
-            }
+            let (source, mesh_ids) = match found {
+                Ok(found) => found,
+                Err(missing) if strict => return Err(missing),
+                Err(_) => {
+                    let id = *rock.get_or_insert_with(|| {
+                        meshes.push(PbrPrimitiveMesh {
+                            mesh: build_enclosed_canyon_mesh(&zone_segment_track(), 10),
+                            material: canyon_material(),
+                        });
+                        meshes.len() - 1
+                    });
+                    (PROCEDURAL_ZONE.to_string(), vec![id])
+                }
+            };
+            let model = placed.matrix();
+            static_instances.extend(mesh_ids.iter().map(|&mesh_id| SceneInstance { mesh_id, model }));
             zones.push(ZoneSlot {
                 index,
-                requested: DIVE_ZONE_GLBS[index],
+                requested: placed.file.clone(),
                 source,
-                origin,
+                origin: Vec3::from_array(placed.at),
                 mesh_ids,
             });
         }
 
-        Self {
+        let mut track = scene.track();
+        if !strict && zones.iter().all(|z| z.source == PROCEDURAL_ZONE) {
+            track = SplineTrack::default_dive_track();
+            zones.clear();
+            static_instances = vec![SceneInstance { mesh_id: meshes.len(), model: Mat4::IDENTITY }];
+            meshes.push(PbrPrimitiveMesh {
+                mesh: build_enclosed_canyon_mesh(&track, 80),
+                material: canyon_material(),
+            });
+        }
+
+        Ok(Self {
+            scene,
+            problem: None,
             track,
             meshes,
             static_instances,
@@ -344,7 +292,7 @@ impl WorldScene {
             rotor_meshes,
             plume_mesh_id,
             zones,
-        }
+        })
     }
 
     pub fn build_deep_sea(skin: &SkinPack) -> Self {
@@ -391,6 +339,8 @@ impl WorldScene {
         let index = DIVE_ZONE_GLBS.iter().position(|&z| z == zone_glb).unwrap_or(2);
 
         Ok(Self {
+            scene: Scene::deep_sea(),
+            problem: None,
             track: straight_track,
             meshes,
             static_instances,
@@ -399,7 +349,7 @@ impl WorldScene {
             plume_mesh_id,
             zones: vec![ZoneSlot {
                 index,
-                requested: DIVE_ZONE_GLBS[index],
+                requested: DIVE_ZONE_GLBS[index].to_string(),
                 source: zone_glb.to_string(),
                 origin: Vec3::ZERO,
                 mesh_ids,
@@ -635,6 +585,47 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    const ROCKS: &str = r#"{
+        "track": { "straight": 200 },
+        "hero": "ship.glb",
+        "models": [
+            { "file": "rock.glb", "at": [0, 0, 20] },
+            { "file": "rock.glb", "at": [9, 0, 80], "turn": 45, "scale": 2 }
+        ],
+        "moods": [{ "at": 0, "fog": [0, 0, 0], "sky": [0, 0, 0] }]
+    }"#;
+
+    #[test]
+    fn a_folder_with_a_scene_file_becomes_that_world() {
+        let dir = models_dir("scene", &["ship.glb", "rock.glb", "surface.glb"]);
+        std::fs::write(dir.join(SCENE_FILE), ROCKS).unwrap();
+        let world = WorldScene::build_with_assets(&SkinPack::default(), Some(&dir));
+        assert_eq!(world.problem, None);
+        assert!((world.track.sample_position(1.0).z - 200.0).abs() < 1e-2);
+        // One rock mesh stands in two places, and nothing of the ocean is left.
+        assert_eq!(world.zones.len(), 2);
+        assert_eq!(world.zones[0].mesh_ids, world.zones[1].mesh_ids);
+        assert_eq!(world.static_instances.len(), 2);
+        assert_eq!(world.static_instances[1].model.w_axis.truncate(), Vec3::new(9.0, 0.0, 80.0));
+        assert!(world.rotor_meshes.is_empty(), "a new vehicle does not get the submarine's propeller");
+        // Vehicle, boost halo and one rock.
+        assert_eq!(world.meshes.len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_scene_file_that_cannot_be_used_gives_the_ocean_and_the_reason() {
+        let dir = models_dir("bad-scene", &["ship.glb"]);
+        for (json, clue) in [(ROCKS, "rock.glb"), ("{", "scene.json"), (&ROCKS.replace("track", "trak"), "trak")] {
+            std::fs::write(dir.join(SCENE_FILE), json).unwrap();
+            let world = WorldScene::build_with_assets(&SkinPack::default(), Some(&dir));
+            let problem = world.problem.expect("a reason");
+            assert!(problem.contains(clue), "wanted \"{clue}\" in: {problem}");
+            assert_eq!(world.scene, Scene::deep_sea());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn zone_showcase_loads_the_named_zone_on_a_straight_stage() {
         let dir = models_dir("showcase", &["sub.glb", "kelp.glb", "cathedral.glb"]);
@@ -651,17 +642,20 @@ mod tests {
     }
 
     #[test]
-    fn zone_tint_moves_smoothly_from_turquoise_to_amber_lit_navy() {
+    fn ocean_moods_move_smoothly_from_turquoise_to_amber_lit_navy() {
+        let ocean = Scene::deep_sea();
+        let zone_tint = |progress: f32| ocean.mood(progress);
+        assert_eq!(ocean.moods.len(), 5);
         let lum = |c: [f32; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
         // Each palette holds at its zone centre.
-        for (i, expected) in ZONE_TINTS.iter().enumerate() {
+        for (i, expected) in ocean.moods.iter().enumerate() {
             let got = zone_tint(0.1 + 0.2 * i as f32);
             for ch in 0..3 {
                 assert!((got.fog[ch] - expected.fog[ch]).abs() < 1e-5, "zone {i} centre fog");
                 assert!((got.sky[ch] - expected.sky[ch]).abs() < 1e-5, "zone {i} centre sky");
-                assert!((got.depth_glow[ch] - expected.depth_glow[ch]).abs() < 1e-5, "zone {i} glow");
+                assert!((got.glow[ch] - expected.glow[ch]).abs() < 1e-5, "zone {i} glow");
             }
-            assert!((got.shaft_strength - expected.shaft_strength).abs() < 1e-5);
+            assert!((got.shafts - expected.shafts).abs() < 1e-5);
         }
         // Surface turquoise: green and blue well above red.
         let s = zone_tint(0.05).fog;
@@ -677,10 +671,10 @@ mod tests {
         assert!(l[2] > 4.0 * l[1] && lum(l) < lum(c));
         // Vault: warm amber depth glow.
         let v = zone_tint(0.95);
-        assert!(v.depth_glow[0] > 0.4 && v.depth_glow[0] > v.depth_glow[1] && v.depth_glow[1] > v.depth_glow[2]);
-        assert_eq!(zone_tint(0.3).depth_glow, [0.0, 0.0, 0.0]);
+        assert!(v.glow[0] > 0.4 && v.glow[0] > v.glow[1] && v.glow[1] > v.glow[2]);
+        assert_eq!(zone_tint(0.3).glow, [0.0, 0.0, 0.0]);
         // Cathedral keeps the strongest overhead shafts.
-        assert!(zone_tint(0.5).shaft_strength > zone_tint(0.3).shaft_strength);
+        assert!(zone_tint(0.5).shafts > zone_tint(0.3).shafts);
         // Smooth: no jump anywhere along the dive.
         let mut prev = zone_tint(0.0);
         for step in 1..=1000 {
@@ -688,9 +682,9 @@ mod tests {
             for ch in 0..3 {
                 assert!((t.fog[ch] - prev.fog[ch]).abs() < 0.005, "fog jump at {step}");
                 assert!((t.sky[ch] - prev.sky[ch]).abs() < 0.005, "sky jump at {step}");
-                assert!((t.depth_glow[ch] - prev.depth_glow[ch]).abs() < 0.01, "glow jump at {step}");
+                assert!((t.glow[ch] - prev.glow[ch]).abs() < 0.01, "glow jump at {step}");
             }
-            assert!((t.shaft_strength - prev.shaft_strength).abs() < 0.01);
+            assert!((t.shafts - prev.shafts).abs() < 0.01);
             prev = t;
         }
         assert_eq!(zone_tint(f32::NAN), zone_tint(0.0));

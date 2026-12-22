@@ -5,6 +5,9 @@ struct CameraUniform {
     sky_fog_color: vec4<f32>,    // rgb = upper water scatter, w = fog_density
     light_dir_boost: vec4<f32>,  // xyz = sun dir, w = boost_factor (0..1)
     zone_fx: vec4<f32>,          // rgb = zone depth glow, w = overhead shaft strength
+    sun: vec4<f32>,
+    sky_light: vec4<f32>,        // soft light on faces that look up
+    ground_light: vec4<f32>,     // and on faces that look down
 };
 
 struct MaterialUniform {
@@ -126,9 +129,8 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 
     // Deep cathedral blue shadows: darker cobalt floor of the hemisphere, crisp overhead skylight
     let hemi_t = n.y * 0.5 + 0.5;
-    let sky_hemi = mix(vec3<f32>(0.003, 0.014, 0.042), vec3<f32>(0.050, 0.160, 0.262), hemi_t * hemi_t);
-    let sun_color = vec3<f32>(0.24, 0.62, 0.86) * 0.92;
-    let diffuse = albedo * (1.0 - metallic * 0.68) * (sky_hemi + sun_color * pow(ndl, 1.35));
+    let sky_hemi = mix(cam.ground_light.rgb, cam.sky_light.rgb, hemi_t * hemi_t);
+    let diffuse = albedo * (1.0 - metallic * 0.68) * (sky_hemi + cam.sun.rgb * pow(ndl, 1.35));
     let specular = spec_tint * spec_pow * (0.35 + 0.65 * ndl);
 
     // Hard silver-blue Fresnel rim separating dark sculpted titanium from deep water
@@ -195,8 +197,8 @@ fn vs_mobile(v: VertexIn, inst: InstanceIn) -> LitVertex {
     let metal = clamp(mat.emissive_and_metal.w, 0.0, 1.0);
     let sun = max(0.0, dot(n, light));
     let hemi = n.y * 0.5 + 0.5;
-    let sky = mix(vec3<f32>(0.003, 0.014, 0.042), vec3<f32>(0.05, 0.16, 0.262), hemi * hemi);
-    let diffuse = (1.0 - metal * 0.68) * (sky + vec3<f32>(0.22, 0.57, 0.79) * sun * sqrt(sun));
+    let sky = mix(cam.ground_light.rgb, cam.sky_light.rgb, hemi * hemi);
+    let diffuse = (1.0 - metal * 0.68) * (sky + cam.sun.rgb * sun * sqrt(sun));
     let grazing = 1.0 - max(dot(n, dir), 0.0);
     let rim = mix(vec3<f32>(0.02, 0.084, 0.128), vec3<f32>(0.39, 0.56, 0.65), metal)
         * grazing * grazing * grazing * grazing;

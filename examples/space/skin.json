@@ -1,0 +1,50 @@
+{
+  "id": "empty-space",
+  "brand_en": "KEEL",
+  "brand_ar": "كيل",
+  "title_en": "OPEN SPACE",
+  "title_ar": "الفضاء المفتوح",
+  "subtitle_en": "PEDAL TO FLY",
+  "subtitle_ar": "بدّل لتطير",
+  "default_language": "en",
+  "hull_color": [
+    1,
+    0.4,
+    0.06
+  ],
+  "accent_color": [
+    0.9,
+    0.5,
+    0.06
+  ],
+  "glow_color": [
+    0.1,
+    0.8,
+    1
+  ],
+  "surface_water_color": [
+    0.008,
+    0.12,
+    0.2
+  ],
+  "abyss_water_color": [
+    0.01,
+    0.02,
+    0.125
+  ],
+  "logo_path": null,
+  "zones": [
+    {
+      "en": "OUTER RIM",
+      "ar": "الحافة الخارجية"
+    },
+    {
+      "en": "DEEP SPACE",
+      "ar": "أعماق الفضاء"
+    },
+    {
+      "en": "THE GLOW",
+      "ar": "الوهج"
+    }
+  ]
+}

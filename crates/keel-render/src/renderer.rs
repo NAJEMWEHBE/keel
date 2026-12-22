@@ -4,10 +4,9 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use crate::storage::{system_epoch_ms, utc_day_key, ExportedReports, RideTelemetry, SessionStorage};
 use keel_core::brain::{TICK_ABANDONED, TICK_FINISHED, TICK_REJECTED};
-use keel_core::world::zone_tint;
 use keel_core::{
-    CadenceTracker, Language, PbrPrimitiveMesh, RideEngine, RideState, SensorState, SkinPack,
-    TextureData, Vertex, WorldScene, ZoneTint,
+    CadenceTracker, Language, PbrPrimitiveMesh, RideEngine, RideState, Scene, SensorState, SkinPack,
+    TextureData, Vertex, WorldScene,
 };
 use std::path::Path;
 use wgpu::util::DeviceExt;
@@ -28,6 +27,9 @@ struct CameraUniform {
     light_dir_boost: [f32; 4],
     /// rgb = zone depth glow, w = overhead light shaft strength.
     zone_fx: [f32; 4],
+    sun: [f32; 4],
+    sky_light: [f32; 4],
+    ground_light: [f32; 4],
 }
 
 #[repr(C)]
@@ -129,7 +131,7 @@ pub struct KeelSession {
     pub last_prize_tier: Option<String>,
     /// One-line result of the last staff action, shown in the staff menu.
     pub staff_status: String,
-    /// Storage problems that did not stop the kiosk.
+    /// Scene and storage problems that did not stop the kiosk.
     pub storage_warnings: Vec<String>,
     /// Wall clock (epoch ms) for ride timestamps and prize days.
     pub wall_clock_ms: fn() -> u64,
@@ -163,6 +165,7 @@ impl KeelSession {
 
     pub fn with_world(skin: SkinPack, world: WorldScene) -> Self {
         let language = skin.default_language;
+        let storage_warnings = world.problem.iter().cloned().collect();
         let (stocked, prize) = prize_slot_from_skin(&skin);
         let engine = RideEngine::new(
             keel_core::brain::DEFAULT_TRACK_LENGTH_MM,
@@ -193,7 +196,7 @@ impl KeelSession {
             last_ride_id: None,
             last_prize_tier: None,
             staff_status: String::new(),
-            storage_warnings: Vec::new(),
+            storage_warnings,
             wall_clock_ms: system_epoch_ms,
             storage: None,
         }
@@ -324,7 +327,7 @@ impl KeelSession {
             }
             BUTTON_STAFF_MENU => {
                 self.staff_menu_open = true;
-                self.staff_status.clear();
+                self.staff_status = self.world.problem.clone().unwrap_or_default();
             }
             BUTTON_LEFT | BUTTON_RIGHT if self.engine.state == RideState::Attract => {
                 self.language = self.language.toggle();
@@ -650,6 +653,9 @@ impl KeelRenderer {
             sky_fog_color: [0.04, 0.16, 0.28, 0.010],
             light_dir_boost: [0.22, 0.96, 0.18, 0.0],
             zone_fx: [0.0, 0.0, 0.0, 1.0],
+            sun: [0.0; 4],
+            sky_light: [0.0; 4],
+            ground_light: [0.0; 4],
         };
         let camera_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("keel-camera-ubo"),
@@ -1068,22 +1074,22 @@ impl KeelRenderer {
         let proj = Mat4::perspective_rh(fov_deg.to_radians(), aspect, 0.25, if self.mobile { 95.0 } else { 320.0 });
         let view_proj = proj * view;
 
-        let (fog, sky_fog, tint) = water_colors(&session.skin, progress);
-        let caustic_strength = (1.0 - progress * 0.72).clamp(0.18, 1.0);
-        let fog_density = 0.0085 + progress * 0.0055;
+        let scene = &session.world.scene;
+        let mood = scene.mood(progress);
+        let (fog, sky_fog) = background(scene, &session.skin, progress);
+        let [sun_x, sun_y, sun_z] = scene.light.from;
+        let light = |[r, g, b]: [f32; 3]| [r, g, b, 0.0];
 
         let ubo = CameraUniform {
             view_proj: view_proj.to_cols_array_2d(),
             camera_pos: [cam_pos.x, cam_pos.y, cam_pos.z, session.elapsed_wall_sec],
-            fog_color: [fog[0], fog[1], fog[2], caustic_strength],
-            sky_fog_color: [sky_fog[0], sky_fog[1], sky_fog[2], fog_density],
-            light_dir_boost: [0.22, 0.96, 0.16, session.boost_fov_blend],
-            zone_fx: [
-                tint.depth_glow[0],
-                tint.depth_glow[1],
-                tint.depth_glow[2],
-                tint.shaft_strength,
-            ],
+            fog_color: [fog[0], fog[1], fog[2], scene.caustics_at(progress)],
+            sky_fog_color: [sky_fog[0], sky_fog[1], sky_fog[2], scene.haze_at(progress)],
+            light_dir_boost: [sun_x, sun_y, sun_z, session.boost_fov_blend],
+            zone_fx: [mood.glow[0], mood.glow[1], mood.glow[2], mood.shafts],
+            sun: light(scene.light.sun),
+            sky_light: light(scene.light.sky),
+            ground_light: light(scene.light.ground),
         };
         self.queue.write_buffer(&self.camera_buf, 0, bytemuck::bytes_of(&ubo));
 
@@ -1473,24 +1479,27 @@ fn build_hud_snapshot(session: &KeelSession, width: u32, height: u32) -> HudSnap
     }
 }
 
-/// The water fog and upper scatter at dive `progress`: the five-zone palette
-/// ([`keel_core::world::zone_tint`]) blended with the skin's own water colours
-/// so branded skins keep their hue.
-fn water_colors(skin: &SkinPack, progress: f32) -> ([f32; 3], [f32; 3], ZoneTint) {
-    let tint = zone_tint(progress);
+/// The background at `progress`, looking level and looking up: the scene's
+/// moods, with as much of the skin's own water colours as the scene asks for.
+fn background(scene: &Scene, skin: &SkinPack, progress: f32) -> ([f32; 3], [f32; 3]) {
+    let mood = scene.mood(progress);
+    let own = 1.0 - scene.skin_tint;
     let skin_fog = lerp_rgb(skin.surface_water_color, skin.abyss_water_color, progress);
-    let fog = lerp_rgb(skin_fog, tint.fog, 0.72);
+    let fog = lerp_rgb(skin_fog, mood.fog, own);
     let skin_sky = [
         (skin_fog[0] * 1.45 + 0.02).min(0.32),
         (skin_fog[1] * 1.55 + 0.06).min(0.55),
         (skin_fog[2] * 1.45 + 0.10).min(0.68),
     ];
-    let sky = lerp_rgb(skin_sky, tint.sky, 0.72);
-    (fog, sky, tint)
+    let sky = lerp_rgb(skin_sky, mood.sky, own);
+    (fog, sky)
 }
 
 fn build_volumetric_shafts(world: &WorldScene) -> Vec<FxVertex> {
     let mut verts = Vec::new();
+    if !world.scene.has_shafts() {
+        return verts;
+    }
     let shafts = 24usize;
     for i in 0..shafts {
         let t = (i as f32 + 0.5) / shafts as f32;
@@ -2149,11 +2158,52 @@ mod tests {
     #[test]
     fn water_colors_follow_the_five_zone_palette() {
         let skin = SkinPack::default();
-        let (surface, _, _) = water_colors(&skin, 0.1);
-        let (cathedral, _, _) = water_colors(&skin, 0.5);
-        let (vault, _, vault_tint) = water_colors(&skin, 0.9);
+        let ocean = Scene::deep_sea();
+        let (surface, _) = background(&ocean, &skin, 0.1);
+        let (cathedral, _) = background(&ocean, &skin, 0.5);
+        let (vault, _) = background(&ocean, &skin, 0.9);
         assert!(surface[1] > cathedral[1] && cathedral[2] > cathedral[1] * 2.0);
         assert!(vault[0] + vault[1] + vault[2] < cathedral[0] + cathedral[1] + cathedral[2]);
-        assert!(vault_tint.depth_glow[0] > 0.4);
+        assert!(ocean.mood(0.9).glow[0] > 0.4);
+    }
+
+    const EMPTY_SPACE: &str = r#"{
+        "track": { "points": [[0,0,0], [12,4,100], [-12,-4,200], [0,0,300]] },
+        "moods": [{ "at": 0, "fog": [0,0,0], "sky": [0,0,0] }]
+    }"#;
+
+    #[test]
+    fn empty_space_is_black_around_a_lit_ship() {
+        let skin = SkinPack::default();
+        let world = WorldScene::from_scene(&skin, Scene::from_json_str(EMPTY_SPACE).unwrap(), None).unwrap();
+        let mut session = KeelSession::with_world(skin, world);
+        session.engine.start(true);
+        session.engine.begin_ride();
+        session.engine.distance_mm = session.engine.track_length_mm / 2;
+        for kiosk in [false, true] {
+            let Ok(pixels) = KeelRenderer::headless_pixels(&session, 270, 480, kiosk) else {
+                assert!(std::env::var("CI").is_ok(), "No wgpu adapter available");
+                return;
+            };
+            // Between the gauges at the top and bottom of the picture.
+            let sky = |x: usize, y: usize| &pixels[(y * 270 + x) * 4..][..3];
+            for (x, y) in [(8, 120), (262, 120), (8, 330), (135, 100)] {
+                assert!(sky(x, y).iter().all(|&c| c <= 2), "kiosk {kiosk}: {:?} at {x},{y}", sky(x, y));
+            }
+            let lit = (120..360).flat_map(|y| (0..270).map(move |x| (x, y)))
+                .filter(|&(x, y)| sky(x, y).iter().any(|&c| c > 60)).count();
+            assert!(lit > 400, "kiosk {kiosk}: only {lit} lit pixels of the ship");
+        }
+    }
+
+    #[test]
+    fn staff_can_read_why_a_scene_was_refused() {
+        let skin = SkinPack::default();
+        let mut world = WorldScene::build_deep_sea(&skin);
+        world.problem = Some("scene.json: rock.glb is missing".into());
+        let mut session = KeelSession::with_world(skin, world);
+        assert_eq!(session.storage_warnings, ["scene.json: rock.glb is missing"]);
+        session.on_button(BUTTON_STAFF_MENU, true);
+        assert_eq!(session.staff_status, "scene.json: rock.glb is missing");
     }
 }

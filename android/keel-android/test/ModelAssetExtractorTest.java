@@ -63,6 +63,7 @@ public class ModelAssetExtractorTest {
             check(ModelAssetExtractor.isModelName("vault.glb") && ModelAssetExtractor.isModelName("SUB.GLB"));
             check(!ModelAssetExtractor.isModelName("../evil.glb") && !ModelAssetExtractor.isModelName("a/b.glb"));
             check(!ModelAssetExtractor.isModelName(".hidden.glb") && !ModelAssetExtractor.isModelName("skin.json"));
+            check(ModelAssetExtractor.isModelName("scene.json") && !ModelAssetExtractor.isModelName("a/scene.json"));
 
             FakeAssets assets = new FakeAssets();
             byte[] surface = bytes(200_000, 1);

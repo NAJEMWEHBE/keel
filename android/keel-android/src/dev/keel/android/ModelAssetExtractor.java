@@ -12,7 +12,8 @@ import java.util.Locale;
 import java.util.Set;
 
 /**
- * Copies the sculpted zone models ({@code assets/models/*.glb}) out of the APK
+ * Copies the models and the scene file ({@code assets/models/*.glb} and
+ * {@code assets/models/scene.json}) out of the APK
  * into a plain folder the native engine can open by path.
  *
  * <p>Pure Java (no Android imports) so it runs in the JVM unit tests. A file is
@@ -51,11 +52,11 @@ public final class ModelAssetExtractor {
 
     private ModelAssetExtractor() {}
 
-    /** A plain {@code .glb} file name with no folder parts. */
+    /** A plain {@code .glb} file name with no folder parts, or the scene file. */
     static boolean isModelName(String name) {
         if (name == null || name.isEmpty() || name.startsWith(".")) return false;
         if (name.contains("/") || name.contains("\\") || name.contains("..")) return false;
-        return name.toLowerCase(Locale.ROOT).endsWith(".glb");
+        return name.toLowerCase(Locale.ROOT).endsWith(".glb") || name.equals("scene.json");
     }
 
     public static Result extract(AssetSource assets, String assetDir, File outDir, String apkStamp)
