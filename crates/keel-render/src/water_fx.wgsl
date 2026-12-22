@@ -37,15 +37,26 @@ fn vs_main(v: FxVertex) -> FxOut {
     return out;
 }
 
-@fragment
-fn fs_main(in: FxOut) -> @location(0) vec4<f32> {
+fn shaft(in: FxOut) -> vec4<f32> {
     // Soft feathered shaft edge across X and gentle vertical fade down into the abyss
     let horiz = sin(clamp(in.uv.x, 0.0, 1.0) * 3.14159265);
-    let vert = pow(1.0 - clamp(in.uv.y, 0.0, 1.0), 1.35);
+    let vert = pow(1.0 - clamp(in.uv.y, 0.0, 1.0), 1.35) * smoothstep(0.0, 0.14, in.uv.y);
     let dist_fade = exp(-in.dist * 0.011);
     // Stronger overhead shafts in open zones, thinner in the deep; tinted by the zone's upper water
     let zone_strength = 0.55 + 0.9 * clamp(cam.zone_fx.w, 0.0, 1.2);
     let alpha = horiz * horiz * vert * dist_fade * in.color.a * zone_strength;
     let tint = mix(in.color.rgb, min(cam.sky_fog_color.rgb * 2.2, vec3<f32>(1.0)), 0.35);
     return vec4<f32>(tint * alpha, alpha);
+}
+
+@fragment
+fn fs_main(in: FxOut) -> @location(0) vec4<f32> {
+    return shaft(in);
+}
+
+// The kiosk camera stops at 95 m. Fade the shafts out before that plane cuts
+// across them, over the same range as the scenery.
+@fragment
+fn fs_mobile(in: FxOut) -> @location(0) vec4<f32> {
+    return shaft(in) * smoothstep(1.0 / 94.0, 1.0 / 58.0, in.clip_pos.w);
 }

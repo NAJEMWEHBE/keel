@@ -10,6 +10,8 @@ fn main() -> Result<(), String> {
     let mut skin_path: Option<PathBuf> = None;
     let mut models_dir: Option<PathBuf> = None;
     let mut data_dir: Option<PathBuf> = None;
+    let mut kiosk = false;
+    let mut shot_at: Option<f64> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -29,6 +31,15 @@ fn main() -> Result<(), String> {
             }
             "--models" if i + 1 < args.len() => {
                 models_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--kiosk" => {
+                kiosk = true;
+                i += 1;
+            }
+            "--at" if i + 1 < args.len() => {
+                let at: f64 = args[i + 1].parse().map_err(|e| format!("--at wants 0 to 1: {e}"))?;
+                shot_at = Some(at.clamp(0.0, 0.99));
                 i += 2;
             }
             "--data-dir" if i + 1 < args.len() => {
@@ -56,7 +67,15 @@ fn main() -> Result<(), String> {
         for step in 1..=25 {
             session.tick(step * 100);
         }
-        KeelRenderer::render_headless_png(&session, 540, 960, &out)?;
+        if let Some(at) = shot_at {
+            session.engine.distance_mm = (session.engine.track_length_mm as f64 * at) as u64;
+            session.tick(2_600);
+        }
+        if kiosk {
+            KeelRenderer::render_headless_kiosk_png(&session, 972, 1728, &out)?;
+        } else {
+            KeelRenderer::render_headless_png(&session, 540, 960, &out)?;
+        }
         println!("Saved headless portrait shot to {}", out.display());
         return Ok(());
     }

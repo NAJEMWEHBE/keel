@@ -85,10 +85,12 @@ public final class KeelActivity extends Activity implements SurfaceHolder.Callba
         }
     }
 
-    private static void sizeScene(SurfaceView view, int w, int h) {
+    private void sizeScene(SurfaceView view, int w, int h) {
         if (w < 1 || h < 1) return;
         // 972 x 1728 at 9:16 leaves room for four coverage samples per pixel.
-        float scale = Math.min(1f, 1728f / Math.max(w, h));
+        // "--ei scene_size 1920" tries another long side on a real panel.
+        int longSide = Math.max(640, Math.min(3840, getIntent().getIntExtra("scene_size", 1728)));
+        float scale = Math.min(1f, (float) longSide / Math.max(w, h));
         view.getHolder().setFixedSize(Math.max(1, Math.round(w * scale)),
                 Math.max(1, Math.round(h * scale)));
     }

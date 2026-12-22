@@ -157,11 +157,14 @@ trait HudPainter {
         let is_rtl = snap.language == Language::Ar;
 
         let top_band_end = ((h * 0.16) as i32).min(snap.height as i32);
-        let bot_band_start = ((h * 0.85) as i32).max(0);
+        // The lower band is fully dark by the time it reaches the boost label.
+        let bot_band_start = (h * 0.80) as i32;
+        let bot_band_full = (h * 0.915) as i32;
 
         // Fast scanline edge scrims (direct row copy — zero per-pixel division!)
         self.fill_vertical_gradient_fast(0, top_band_end, [4, 10, 18, 178], [4, 10, 18, 0]);
-        self.fill_vertical_gradient_fast(bot_band_start, snap.height as i32, [4, 10, 18, 0], [4, 10, 18, 200]);
+        self.fill_vertical_gradient_fast(bot_band_start, bot_band_full, [4, 10, 18, 0], [4, 10, 18, 206]);
+        self.fill_vertical_gradient_fast(bot_band_full, snap.height as i32, [4, 10, 18, 206], [4, 10, 18, 224]);
 
         // Generous breathing room between 132px numerals and the architectural progress rule
         let rule_y = margin_y + (236.0 * s) as i32;
@@ -290,7 +293,7 @@ trait HudPainter {
             if snap.boost_charge_pct >= 100 || snap.boost_active {
                 col_amber
             } else {
-                col_label
+                [205, 228, 240, 250]
             },
             is_rtl,
         );
@@ -325,7 +328,7 @@ trait HudPainter {
             rail_w,
             (32.0 * s).max(9.0),
             Weight::BOLD,
-            [140, 178, 198, 190],
+            [168, 200, 216, 235],
             is_rtl,
         );
 
@@ -706,6 +709,22 @@ mod tests {
             staff_status: String::new(),
         };
         let bytes = hud.update(&snap).expect("first frame must rasterize");
+        // The boost label sits over sunlit sand in the first zone.
+        let light = |c: f32| if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
+        let over_sand = |y: usize, x: usize| {
+            let px = &bytes[(y * 540 + x) * 4..][..4];
+            let a = px[3] as f32 / 255.0;
+            [165.0, 210.0, 200.0].iter().zip(&px[..3]).zip([0.2126, 0.7152, 0.0722])
+                .map(|((&sand, &c), weight)| {
+                    (light(c as f32 / 255.0) * a + light(sand / 255.0) * (1.0 - a)) * weight
+                })
+                .sum::<f32>()
+        };
+        let row = (3840 - 110 - 135 - 56) / 4;
+        let label = (row..row + 12).flat_map(|y| (0..540).map(move |x| (y, x)))
+            .map(|(y, x)| over_sand(y, x)).fold(0.0, f32::max);
+        let contrast = (label + 0.05) / (over_sand(row + 6, 270) + 0.05);
+        assert!(contrast >= 4.5, "boost label contrast {contrast:.1}");
         let non_zero = bytes.as_chunks::<4>().0.iter().filter(|px| px[3] > 200).count();
         assert!(non_zero > 2_000, "Cairo Arabic HUD must draw visible glyphs and bars");
         assert!(hud.update(&snap).is_none(), "identical snapshot must skip re-rasterization");
