@@ -24,13 +24,16 @@ pub(crate) fn grain_tiles(prim: &PbrPrimitiveMesh) -> f32 {
     // however tightly the model was unwrapped.
     let (mut world, mut atlas) = (0.0f64, 0.0f64);
     for tri in prim.mesh.indices.as_chunks::<3>().0 {
-        let [a, b, c] = tri.map(|i| &prim.mesh.vertices[i as usize]);
+        let [Some(a), Some(b), Some(c)] = tri.map(|i| prim.mesh.vertices.get(i as usize)) else {
+            return 0.0;
+        };
         let edge = |v: &keel_core::Vertex| Vec3::from_array(v.position) - Vec3::from_array(a.position);
         let edge_uv = |v: &keel_core::Vertex| Vec2::from_array(v.uv) - Vec2::from_array(a.uv);
         world += edge(b).cross(edge(c)).length() as f64;
         atlas += edge_uv(b).perp_dot(edge_uv(c)).abs() as f64;
     }
-    if atlas < 1e-6 { 0.0 } else { (world / atlas).sqrt() as f32 / GRAIN_METRES }
+    let tiles = (world / atlas).sqrt() as f32 / GRAIN_METRES;
+    if atlas > 1e-6 && tiles.is_finite() { tiles } else { 0.0 }
 }
 
 /// Tiling stone grain, one byte per texel, centred on mid grey.
@@ -69,21 +72,33 @@ pub(crate) fn grain() -> Vec<u8> {
 
 const DOWNSAMPLE: &str = "
 @group(0) @binding(0) var source: texture_2d<f32>;
-@group(0) @binding(1) var bilinear: sampler;
-struct Corner { @builtin(position) clip: vec4<f32>, @location(0) uv: vec2<f32> };
-@vertex fn vs(@builtin(vertex_index) i: u32) -> Corner {
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
     let uv = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
-    return Corner(vec4<f32>(uv * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0), 0.0, 1.0), uv);
+    return vec4<f32>(uv * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0), 0.0, 1.0);
 }
-@fragment fn fs(in: Corner) -> @location(0) vec4<f32> {
-    return textureSample(source, bilinear, in.uv);
+// Averages the exact source area under each target texel. An odd size does not
+// halve evenly, so up to three texels a side share the average by coverage.
+@fragment fn fs(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
+    let size = vec2<i32>(textureDimensions(source));
+    let step = vec2<f32>(size) / vec2<f32>(max(size / 2, vec2<i32>(1)));
+    let lo = floor(at.xy) * step;
+    let hi = lo + step;
+    let first = vec2<i32>(floor(lo + vec2<f32>(0.001)));
+    var sum = vec4<f32>(0.0);
+    for (var y = 0; y < 3; y++) {
+        for (var x = 0; x < 3; x++) {
+            let cell = first + vec2<i32>(x, y);
+            let cover = max(min(hi, vec2<f32>(cell) + 1.0) - max(lo, vec2<f32>(cell)), vec2<f32>(0.0));
+            sum += textureLoad(source, min(cell, size - 1), 0) * cover.x * cover.y;
+        }
+    }
+    return sum / (step.x * step.y);
 }";
 
 /// Uploads material textures and fills their mip chains on the GPU. The
 /// filtering runs through sRGB views, so colours average as light.
 pub(crate) struct TextureLoader {
     layout: wgpu::BindGroupLayout,
-    sampler: wgpu::Sampler,
     pipelines: [(wgpu::TextureFormat, wgpu::RenderPipeline); 3],
 }
 
@@ -95,24 +110,16 @@ impl TextureLoader {
         });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("keel-downsample-bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        multisampled: false,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    },
-                    count: None,
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    multisampled: false,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
                 },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
+                count: None,
+            }],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("keel-downsample-layout"),
@@ -148,15 +155,7 @@ impl TextureLoader {
             });
             (format, pipeline)
         });
-        Self {
-            layout,
-            sampler: device.create_sampler(&wgpu::SamplerDescriptor {
-                mag_filter: wgpu::FilterMode::Linear,
-                min_filter: wgpu::FilterMode::Linear,
-                ..Default::default()
-            }),
-            pipelines,
-        }
+        Self { layout, pipelines }
     }
 
     pub(crate) fn upload(
@@ -166,7 +165,12 @@ impl TextureLoader {
         data: &TextureData,
         format: wgpu::TextureFormat,
     ) -> wgpu::Texture {
-        self.upload_texels(device, queue, [data.width.max(1), data.height.max(1)], &data.rgba, format)
+        // An image without all its pixels becomes plain white.
+        let needed = data.width as usize * data.height as usize * 4;
+        if needed == 0 || data.rgba.len() < needed {
+            return self.upload_texels(device, queue, [1, 1], &[255; 4], format);
+        }
+        self.upload_texels(device, queue, [data.width, data.height], &data.rgba, format)
     }
 
     pub(crate) fn upload_grain(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::Texture {
@@ -183,6 +187,12 @@ impl TextureLoader {
     ) -> wgpu::Texture {
         let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
         let levels = mip_levels(width, height);
+        let mut usage = wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_DST
+            | wgpu::TextureUsages::RENDER_ATTACHMENT;
+        if cfg!(test) {
+            usage |= wgpu::TextureUsages::COPY_SRC;
+        }
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("keel-material-texture"),
             size,
@@ -190,10 +200,7 @@ impl TextureLoader {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_DST
-                | wgpu::TextureUsages::COPY_SRC
-                | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage,
             view_formats: &[],
         });
         queue.write_texture(
@@ -221,16 +228,10 @@ impl TextureLoader {
                 let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: None,
                     layout: &self.layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::TextureView(&level(target - 1)),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::Sampler(&self.sampler),
-                        },
-                    ],
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&level(target - 1)),
+                    }],
                 });
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("keel-downsample-pass"),
@@ -264,12 +265,14 @@ mod tests {
     use keel_core::{MeshData, PbrMaterialData, Vertex};
 
     fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
-        let instance = wgpu::Instance::default();
+        // WGPU_BACKEND=gl runs these on OpenGL, the fallback on older kiosks.
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()));
         let Some(adapter) = adapter else {
             assert!(std::env::var("CI").is_ok(), "No wgpu adapter available");
             return None;
         };
+        println!("texture tests on {:?}", adapter.get_info().backend);
         Some(pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default(), None)).unwrap())
     }
 
@@ -335,6 +338,52 @@ mod tests {
                 assert_eq!(a, 255);
             }
         }
+    }
+
+    #[test]
+    fn odd_sizes_keep_every_texel_in_the_average() {
+        let Some((device, queue)) = gpu() else { return };
+        let loader = TextureLoader::new(&device);
+        let image = |width: u32, height: u32, texels: &[u8]| TextureData {
+            width,
+            height,
+            rgba: texels.iter().flat_map(|&v| [v, v, v, 255]).collect(),
+        };
+        // Plain data, so the expected value is the ordinary mean.
+        for (width, height, texels, expected) in [
+            (3, 1, vec![255, 0, 255], 170i32),
+            (1, 3, vec![255, 0, 255], 170),
+            (3, 3, vec![255, 255, 255, 255, 0, 255, 255, 255, 255], 227),
+            (5, 1, vec![0, 0, 0, 0, 255], 51),
+            (7, 1, vec![255, 0, 0, 0, 0, 0, 0], 36),
+        ] {
+            let data = image(width, height, &texels);
+            let texture = loader.upload(&device, &queue, &data, wgpu::TextureFormat::Rgba8Unorm);
+            let last = texture.mip_level_count() - 1;
+            let [v, ..] = texel(&device, &queue, &texture, last);
+            assert!((v as i32 - expected).abs() <= 2, "{width}x{height}: {v}, wanted {expected}");
+        }
+    }
+
+    #[test]
+    fn short_or_empty_images_upload_as_plain_white() {
+        let Some((device, queue)) = gpu() else { return };
+        let loader = TextureLoader::new(&device);
+        for (width, height, rgba) in [(0, 0, vec![]), (4, 4, vec![9; 8])] {
+            let data = TextureData { width, height, rgba };
+            let texture = loader.upload(&device, &queue, &data, wgpu::TextureFormat::Rgba8Unorm);
+            assert_eq!(texel(&device, &queue, &texture, 0), [255; 4], "{width}x{height}");
+        }
+    }
+
+    #[test]
+    fn grain_skips_malformed_geometry() {
+        let mut broken = slab(18.0, 1.0, 0.0, 0.8);
+        broken.mesh.indices = vec![0, 1, 999];
+        assert_eq!(grain_tiles(&broken), 0.0);
+        let mut nan = slab(18.0, 1.0, 0.0, 0.8);
+        nan.mesh.vertices[0].uv = [f32::NAN; 2];
+        assert_eq!(grain_tiles(&nan), 0.0);
     }
 
     fn slab(metres: f32, uv: f32, metallic: f32, roughness: f32) -> PbrPrimitiveMesh {

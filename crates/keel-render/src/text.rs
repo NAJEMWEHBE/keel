@@ -97,7 +97,7 @@ impl CairoHudCanvas {
             self.pixels.fill(0);
         } else {
             self.clear_rows(0, (self.height as f32 * 0.16) as i32);
-            self.clear_rows((self.height as f32 * 0.85) as i32, self.height as i32);
+            self.clear_rows((self.height as f32 * 0.80) as i32, self.height as i32);
         }
         self.layout(snap);
 
@@ -163,8 +163,8 @@ trait HudPainter {
 
         // Fast scanline edge scrims (direct row copy — zero per-pixel division!)
         self.fill_vertical_gradient_fast(0, top_band_end, [4, 10, 18, 178], [4, 10, 18, 0]);
-        self.fill_vertical_gradient_fast(bot_band_start, bot_band_full, [4, 10, 18, 0], [4, 10, 18, 206]);
-        self.fill_vertical_gradient_fast(bot_band_full, snap.height as i32, [4, 10, 18, 206], [4, 10, 18, 224]);
+        self.fill_vertical_gradient_fast(bot_band_start, bot_band_full, [4, 10, 18, 0], [4, 10, 18, 226]);
+        self.fill_vertical_gradient_fast(bot_band_full, snap.height as i32, [4, 10, 18, 226], [4, 10, 18, 234]);
 
         // Generous breathing room between 132px numerals and the architectural progress rule
         let rule_y = margin_y + (236.0 * s) as i32;
@@ -684,7 +684,7 @@ mod tests {
     #[test]
     fn renders_arabic_rtl_and_english_cairo_hud_pixels() {
         let mut hud = CairoHudCanvas::new(540, 960);
-        let snap = HudSnapshot {
+        let mut snap = HudSnapshot {
             width: 540,
             height: 960,
             language: Language::Ar,
@@ -708,10 +708,9 @@ mod tests {
             prize_left: 10,
             staff_status: String::new(),
         };
-        let bytes = hud.update(&snap).expect("first frame must rasterize");
-        // The boost label sits over sunlit sand in the first zone.
+        // The lower labels sit over sunlit sand in the first zone.
         let light = |c: f32| if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
-        let over_sand = |y: usize, x: usize| {
+        let over_sand = |bytes: &[u8], y: usize, x: usize| {
             let px = &bytes[(y * 540 + x) * 4..][..4];
             let a = px[3] as f32 / 255.0;
             [165.0, 210.0, 200.0].iter().zip(&px[..3]).zip([0.2126, 0.7152, 0.0722])
@@ -720,11 +719,19 @@ mod tests {
                 })
                 .sum::<f32>()
         };
-        let row = (3840 - 110 - 135 - 56) / 4;
-        let label = (row..row + 12).flat_map(|y| (0..540).map(move |x| (y, x)))
-            .map(|(y, x)| over_sand(y, x)).fold(0.0, f32::max);
-        let contrast = (label + 0.05) / (over_sand(row + 6, 270) + 0.05);
-        assert!(contrast >= 4.5, "boost label contrast {contrast:.1}");
+        for (charge, active) in [(80, false), (100, false), (100, true)] {
+            snap.boost_charge_pct = charge;
+            snap.boost_active = active;
+            let bytes = hud.update(&snap).expect("a changed gauge must rasterize");
+            for (name, from_bottom) in [("boost", 110 + 135 + 56), ("sensor", 110 + 54)] {
+                let row = (3840 - from_bottom) / 4;
+                let label = (row..row + 11).flat_map(|y| (0..540).map(move |x| (y, x)))
+                    .map(|(y, x)| over_sand(bytes, y, x)).fold(0.0, f32::max);
+                let contrast = (label + 0.05) / (over_sand(bytes, row + 6, 270) + 0.05);
+                assert!(contrast >= 4.5, "{name} label at {charge}% (active {active}): {contrast:.2}");
+            }
+        }
+        let bytes = &hud.pixels;
         let non_zero = bytes.as_chunks::<4>().0.iter().filter(|px| px[3] > 200).count();
         assert!(non_zero > 2_000, "Cairo Arabic HUD must draw visible glyphs and bars");
         assert!(hud.update(&snap).is_none(), "identical snapshot must skip re-rasterization");
