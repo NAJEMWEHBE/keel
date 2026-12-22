@@ -1,3 +1,4 @@
+use crate::scene::is_plain_file_name;
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use std::path::Path;
@@ -202,9 +203,26 @@ impl MeshData {
     }
 
     /// Loads a glTF 2.0 / `.glb` file preserving node transforms, UVs, tangents, and embedded PBR textures.
+    /// Data kept outside the model must be a plain file beside it.
     pub fn load_gltf_pbr(path: &Path) -> Result<Vec<PbrPrimitiveMesh>, String> {
-        let (doc, buffers, images) =
-            gltf::import(path).map_err(|e| format!("gltf import failed: {e}"))?;
+        let failed = |e: gltf::Error| format!("gltf import failed: {e}");
+        let gltf::Gltf { document: doc, blob } = gltf::Gltf::open(path).map_err(failed)?;
+        let buffer_uris = doc.buffers().filter_map(|b| match b.source() {
+            gltf::buffer::Source::Uri(uri) => Some(uri),
+            gltf::buffer::Source::Bin => None,
+        });
+        let image_uris = doc.images().filter_map(|i| match i.source() {
+            gltf::image::Source::Uri { uri, .. } => Some(uri),
+            gltf::image::Source::View { .. } => None,
+        });
+        for uri in buffer_uris.chain(image_uris) {
+            if !uri.starts_with("data:") && !is_plain_file_name(&uri.replace("%20", " ")) {
+                return Err(format!("the model asks for \"{uri}\", which is outside its folder"));
+            }
+        }
+        let folder = path.parent();
+        let buffers = gltf::import_buffers(&doc, folder, blob).map_err(failed)?;
+        let images = gltf::import_images(&doc, folder, &buffers).map_err(failed)?;
         let mut results = Vec::new();
 
         // Collect all nodes with their accumulated world transforms
@@ -574,6 +592,26 @@ fn compute_mesh_tangents(vertices: &mut [Vertex], indices: &[u32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_model_cannot_pull_in_files_from_outside_its_folder() {
+        let inside = write_test_gltf("outside", 2, 4);
+        assert!(MeshData::load_gltf_pbr(&inside).is_ok(), "a plain file beside the model is fine");
+        let json = std::fs::read_to_string(&inside).unwrap();
+        let folder = inside.parent().unwrap().file_name().unwrap().to_str().unwrap();
+        let absolute = inside.with_file_name("mesh.bin").to_str().unwrap().replace('\\', "/");
+        for uri in [
+            format!("../{folder}/mesh.bin"),
+            format!("%2e%2e/{folder}/mesh.bin"),
+            format!("..%2f{folder}%2Fmesh.bin"),
+            absolute.clone(),
+            format!("file://{absolute}"),
+        ] {
+            std::fs::write(&inside, json.replace("mesh.bin", &uri)).unwrap();
+            let error = MeshData::load_gltf_pbr(&inside).err().unwrap_or_else(|| panic!("{uri} was read"));
+            assert!(error.contains("outside its folder"), "{uri}: {error}");
+        }
+    }
 
     fn write_test_gltf(name: &str, bad_index: u32, mode: u32) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("keel-gltf-test-{name}"));

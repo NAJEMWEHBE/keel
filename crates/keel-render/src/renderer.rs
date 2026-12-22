@@ -6,7 +6,7 @@ use crate::storage::{system_epoch_ms, utc_day_key, ExportedReports, RideTelemetr
 use keel_core::brain::{TICK_ABANDONED, TICK_FINISHED, TICK_REJECTED};
 use keel_core::{
     CadenceTracker, Language, PbrPrimitiveMesh, RideEngine, RideState, Scene, SensorState, SkinPack,
-    TextureData, Vertex, WorldScene,
+    SplineFrame, TextureData, Vertex, WorldScene,
 };
 use std::path::Path;
 use wgpu::util::DeviceExt;
@@ -1067,10 +1067,7 @@ impl KeelRenderer {
         let fov_deg = 54.0 + session.boost_fov_blend * 10.0;
         let aspect = self.width as f32 / self.height as f32;
 
-        // Astra chase camera: 18° above stern, hull ~38% of portrait width
-        let cam_pos = frame.position - frame.forward * 8.8 + frame.up * 2.9;
-        let cam_target = frame.position + frame.forward * 14.5 + frame.up * 0.25;
-        let view = Mat4::look_at_rh(cam_pos, cam_target, Vec3::Y);
+        let (cam_pos, view) = chase_view(&frame);
         let proj = Mat4::perspective_rh(fov_deg.to_radians(), aspect, 0.25, if self.mobile { 95.0 } else { 320.0 });
         let view_proj = proj * view;
 
@@ -1477,6 +1474,19 @@ fn build_hud_snapshot(session: &KeelSession, width: u32, height: u32) -> HudSnap
         prize_left: session.engine.prize.left_for_slot(session.engine.stocked),
         staff_status: session.staff_status.clone(),
     }
+}
+
+/// The chase camera: its position, 18° above the stern with the hull at about
+/// 38% of the portrait width, and its view.
+fn chase_view(frame: &SplineFrame) -> (Vec3, Mat4) {
+    let eye = frame.position - frame.forward * 8.8 + frame.up * 2.9;
+    let target = frame.position + frame.forward * 14.5 + frame.up * 0.25;
+    // World up fails when the camera looks along it. As the course steepens,
+    // ease over to the course's own up, which never lines up with the view.
+    let level = Vec3::Y.cross(frame.forward).normalize_or(Vec3::X);
+    let course_up = frame.forward.cross(level);
+    let steep = ((frame.forward.y.abs() - 0.7) / 0.2).clamp(0.0, 1.0);
+    (eye, Mat4::look_at_rh(eye, target, Vec3::Y.lerp(course_up, steep).normalize()))
 }
 
 /// The background at `progress`, looking level and looking up: the scene's
@@ -2193,6 +2203,38 @@ mod tests {
             let lit = (120..360).flat_map(|y| (0..270).map(move |x| (x, y)))
                 .filter(|&(x, y)| sky(x, y).iter().any(|&c| c > 60)).count();
             assert!(lit > 400, "kiosk {kiosk}: only {lit} lit pixels of the ship");
+        }
+    }
+
+    #[test]
+    fn a_steep_course_never_loses_the_picture() {
+        let skin = SkinPack::default();
+        // Just off vertical, the chase camera used to look exactly along the
+        // world's up axis, which has no answer for which way is up.
+        let blind = 23.3f32.atan2(2.65).to_degrees();
+        for pitch in [90.0, blind, 60.0, -60.0, -blind, -90.0f32] {
+            let (y, z) = pitch.to_radians().sin_cos();
+            let points: Vec<_> = (0..4).map(|i| [0.0, y * 100.0 * i as f32, z * 100.0 * i as f32]).collect();
+            let json = EMPTY_SPACE.replace("[[0,0,0], [12,4,100], [-12,-4,200], [0,0,300]]", &format!("{points:?}"));
+            let world = WorldScene::from_scene(&skin, Scene::from_json_str(&json).unwrap(), None).unwrap();
+            for step in 0..=1000 {
+                let view = chase_view(&world.track.sample_frame(step as f32 / 1000.0)).1;
+                assert!(view.is_finite(), "pitch {pitch} at {step}: {view}");
+                let right = view.row(0).truncate();
+                // The course is straight, so the picture must not roll either.
+                assert!(right.x.abs() > 0.999, "pitch {pitch} at {step}: {right}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_camera_stays_level_on_ordinary_courses() {
+        let track = keel_core::SplineTrack::default_dive_track();
+        for step in 0..=100 {
+            let frame = track.sample_frame(step as f32 / 100.0);
+            let (eye, view) = chase_view(&frame);
+            let target = frame.position + frame.forward * 14.5 + frame.up * 0.25;
+            assert_eq!(view, Mat4::look_at_rh(eye, target, Vec3::Y));
         }
     }
 

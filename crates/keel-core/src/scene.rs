@@ -113,6 +113,14 @@ impl Default for Light {
     }
 }
 
+/// A file name that cannot lead out of its folder.
+pub(crate) fn is_plain_file_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('.')
+        && !name.contains("..")
+        && !name.contains(|c: char| c.is_control() || matches!(c, '/' | '\\' | ':' | '%'))
+}
+
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
@@ -157,8 +165,7 @@ impl Scene {
         }
         let files = [&self.hero, &self.rotors, &self.stand_in];
         for file in files.into_iter().flatten().chain(self.models.iter().map(|m| &m.file)) {
-            let plain = !file.starts_with('.') && !file.contains(['/', '\\', ':']);
-            if !plain || !file.to_ascii_lowercase().ends_with(".glb") {
+            if !is_plain_file_name(file) || !file.to_ascii_lowercase().ends_with(".glb") {
                 return Err(format!("\"{file}\" must be the plain name of a .glb file beside {SCENE_FILE}"));
             }
         }
@@ -290,6 +297,8 @@ mod tests {
             (with(r#""moods""#, r#""hero": "../ship.glb", "moods""#), "../ship.glb"),
             (with(r#"[{ "at": 0, "fog": [0,0,0.01], "sky": [0,0,0.02] }]"#, "[]"), "at least one"),
             (model(r#"{ "file": "C:rock.glb", "at": [0,0,0] }"#), "plain name"),
+            (model(r#"{ "file": "a..glb", "at": [0,0,0] }"#), "plain name"),
+            (model(r#"{ "file": "a\nb.glb", "at": [0,0,0] }"#), "plain name"),
             (model(r#"{ "file": "rock.png", "at": [0,0,0] }"#), "plain name"),
             (model(r#"{ "file": "rock.glb", "at": [0,0,0], "scale": 0 }"#), "scale of rock.glb"),
         ] {
