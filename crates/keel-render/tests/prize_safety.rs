@@ -111,6 +111,27 @@ fn bronze_listed_before_gold_still_awards_gold_when_earned() {
 }
 
 #[test]
+fn in_memory_bronze_before_gold_awards_gold_then_falls_through_to_bronze() {
+    let skin = SkinPack {
+        prize_tiers: vec![
+            tier("bronze", 60_000, 2, false, 0),
+            tier("gold", 15_000, 1, false, 0),
+        ],
+        ..SkinPack::default()
+    };
+    let mut clock = 0u64;
+    let mut session = KeelSession::new(skin).with_in_memory_prizes();
+
+    let elapsed = finish_ride(&mut session, &mut clock, 30_000, 1_100);
+    assert!(elapsed <= 15_000);
+    assert_eq!(session.last_prize_tier.as_deref(), Some("gold"));
+
+    let elapsed2 = finish_ride(&mut session, &mut clock, 30_000, 1_100);
+    assert!(elapsed2 <= 15_000);
+    assert_eq!(session.last_prize_tier.as_deref(), Some("bronze"));
+}
+
+#[test]
 fn zero_stock_with_daily_cap_never_awards_in_memory_or_storage() {
     let skin = SkinPack {
         prize_tiers: vec![tier("capped-empty", 60_000, 0, true, 5)],
@@ -118,7 +139,7 @@ fn zero_stock_with_daily_cap_never_awards_in_memory_or_storage() {
     };
 
     // In-memory store
-    let mut mem = KeelSession::new(skin.clone());
+    let mut mem = KeelSession::new(skin.clone()).with_in_memory_prizes();
     let mut clock = 0u64;
     let elapsed = finish_ride(&mut mem, &mut clock, 30_000, 1_100);
     assert!(elapsed <= 60_000);
@@ -140,6 +161,181 @@ fn zero_stock_with_daily_cap_never_awards_in_memory_or_storage() {
         db_session.last_prize_tier
     );
     assert_eq!(db_session.engine.prize.won_today, 0);
+}
+
+#[test]
+fn skin_stock_dropped_to_zero_on_restart_never_awards_db_leftover_and_warns_staff() {
+    let dir = TempDir::new("stock-dropped-zero");
+    let mut clock = 0u64;
+
+    // Boot 1: gold starts with stock 3, win 1 (DB now holds stock 2).
+    let skin_v1 = SkinPack {
+        prize_tiers: vec![tier("gold", 60_000, 3, false, 0)],
+        ..SkinPack::default()
+    };
+    let mut s1 = KeelSession::with_storage(skin_v1, None, &dir.0).unwrap();
+    finish_ride(&mut s1, &mut clock, 20_000, 1_100);
+    assert_eq!(s1.last_prize_tier.as_deref(), Some("gold"));
+    drop(s1);
+
+    // Boot 2: operator sets skin stock to 0 -> must NEVER award despite DB stock 2.
+    let skin_v2 = SkinPack {
+        prize_tiers: vec![tier("gold", 60_000, 0, false, 0)],
+        ..SkinPack::default()
+    };
+    let mut s2 = KeelSession::with_storage(skin_v2, None, &dir.0).unwrap();
+    finish_ride(&mut s2, &mut clock, 20_000, 1_100);
+    assert!(
+        s2.last_prize_tier.is_none(),
+        "configured stock 0 must never award even if DB retains old stock, got {:?}",
+        s2.last_prize_tier
+    );
+    assert!(
+        s2.storage_warnings
+            .iter()
+            .any(|w| w.contains("gold") && w.contains('0')),
+        "staff warnings must mention tier with stock 0: {:?}",
+        s2.storage_warnings
+    );
+    assert!(
+        s2.staff_status.contains("gold"),
+        "staff_status must surface tier warning: {:?}",
+        s2.staff_status
+    );
+}
+
+#[test]
+fn zero_max_time_tier_is_skipped_and_does_not_block_or_take_staff_slot() {
+    let dir = TempDir::new("zero-max-time");
+    let skin = SkinPack {
+        prize_tiers: vec![
+            tier("impossible", 0, 5, false, 0),
+            tier("real", 60_000, 2, false, 0),
+        ],
+        ..SkinPack::default()
+    };
+    let mut clock = 0u64;
+    let mut session = KeelSession::with_storage(skin, None, &dir.0).unwrap();
+    // Staff HUD slot must show the real tier (stock 2), not the impossible 0 ms tier (stock 5).
+    assert_eq!(session.engine.prize.start_stock, 2);
+    assert_eq!(
+        session.engine.prize.left_for_slot(session.engine.stocked),
+        2
+    );
+    finish_ride(&mut session, &mut clock, 20_000, 1_100);
+    assert_eq!(session.last_prize_tier.as_deref(), Some("real"));
+}
+
+#[test]
+fn primary_staff_slot_follows_best_tier_when_bronze_listed_before_gold() {
+    let dir = TempDir::new("staff-slot-order");
+    let skin = SkinPack {
+        prize_tiers: vec![
+            tier("bronze", 60_000, 9, false, 0),
+            tier("gold", 15_000, 2, false, 0),
+        ],
+        ..SkinPack::default()
+    };
+    let session = KeelSession::with_storage(skin, None, &dir.0).unwrap();
+    assert_eq!(
+        session.engine.prize.start_stock, 2,
+        "staff slot must track best tier (gold, stock 2), not bronze (stock 9)"
+    );
+    assert_eq!(
+        session.engine.prize.left_for_slot(session.engine.stocked),
+        2
+    );
+}
+
+#[test]
+fn session_without_data_dir_disables_prizes_and_refuses_restock() {
+    let skin = SkinPack {
+        prize_tiers: vec![tier("gold", 60_000, 2, true, 2)],
+        ..SkinPack::default()
+    };
+    let mut session = KeelSession::with_assets(skin, None);
+    let mut clock = 0u64;
+    finish_ride(&mut session, &mut clock, 20_000, 1_100);
+    assert!(
+        session.last_prize_tier.is_none(),
+        "desktop/no-data-dir session must not award prizes without lasting storage, got {:?}",
+        session.last_prize_tier
+    );
+    assert!(session.staff_status.contains("storage disabled"));
+
+    // Opening staff menu keeps the reason visible.
+    session.on_button(keel_render::renderer::BUTTON_STAFF_MENU, true);
+    assert!(
+        session.staff_status.contains("storage disabled"),
+        "menu must keep reason visible: {:?}",
+        session.staff_status
+    );
+
+    // Restock must report prizes are off and why instead of "PRIZES RESTOCKED".
+    session.on_button(keel_render::renderer::BUTTON_LEFT, true);
+    assert!(
+        session.staff_status != "PRIZES RESTOCKED"
+            && session
+                .staff_status
+                .to_ascii_lowercase()
+                .contains("disabled"),
+        "restock while prizes disabled gave misleading status: {:?}",
+        session.staff_status
+    );
+
+    // Starting a new event must keep prizes disabled.
+    session.staff_new_event("Retry Event").unwrap();
+    finish_ride(&mut session, &mut clock, 20_000, 1_100);
+    assert!(
+        session.last_prize_tier.is_none(),
+        "new event must not re-enable prizes without lasting storage"
+    );
+    assert_eq!(
+        session.engine.prize.left_for_slot(session.engine.stocked),
+        0
+    );
+}
+
+#[test]
+fn in_memory_and_sqlite_stores_match_on_random_tiers_order_stock_and_caps() {
+    let mut rng = Rng::new(SEED ^ 0x99);
+    for run in 0..10u64 {
+        let dir = TempDir::new(&format!("parity-{run}"));
+        let mut tiers = vec![
+            tier("zero-time", 0, 3, false, 0),
+            tier("gold", 2_500, rng.range(4), rng.bool(), rng.range(3)),
+            tier("silver", 5_000, rng.range(4), rng.bool(), rng.range(3)),
+            tier("bronze", 60_000, rng.range(4), rng.bool(), rng.range(3)),
+        ];
+        for i in (1..tiers.len()).rev() {
+            let j = rng.range(i as u64 + 1) as usize;
+            tiers.swap(i, j);
+        }
+        let skin = SkinPack {
+            prize_tiers: tiers,
+            ..SkinPack::default()
+        };
+        let mut clock_db = 0u64;
+        let mut clock_mem = 0u64;
+        let mut db_s = KeelSession::with_storage(skin.clone(), None, &dir.0).unwrap();
+        let mut mem_s = KeelSession::new(skin.clone()).with_in_memory_prizes();
+
+        for ride_idx in 0..12u64 {
+            let (track_mm, rpm_x10) = match rng.range(3) {
+                0 => (20_000, 1_100),
+                1 => (70_000, 1_100),
+                _ => (90_000, 600),
+            };
+            let e_db = finish_ride(&mut db_s, &mut clock_db, track_mm, rpm_x10);
+            let e_mem = finish_ride(&mut mem_s, &mut clock_mem, track_mm, rpm_x10);
+            assert_eq!(e_db, e_mem);
+            assert_eq!(
+                mem_s.last_prize_tier, db_s.last_prize_tier,
+                "seed={SEED:#x} run={run} ride={ride_idx} elapsed={e_db} mem={:?} db={:?}",
+                mem_s.last_prize_tier, db_s.last_prize_tier
+            );
+        }
+    }
 }
 
 #[test]

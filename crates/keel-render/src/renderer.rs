@@ -132,19 +132,31 @@ pub struct KeelSession {
     pub storage_warnings: Vec<String>,
     /// Set when lasting storage is unavailable so stocked/capped prizes stay off.
     prizes_disabled_reason: Option<String>,
+    /// Per-tier slots used only when a caller opts in via `with_in_memory_prizes`.
+    in_memory_prizes: std::collections::HashMap<String, keel_core::PrizeSlot>,
     /// Wall clock (epoch ms) for ride timestamps and prize days.
     pub wall_clock_ms: fn() -> u64,
     storage: Option<SessionStorage>,
 }
 
+const NO_DATA_DIR_REASON: &str = "storage disabled: no data directory";
+
+fn build_in_memory_slots(skin: &SkinPack) -> std::collections::HashMap<String, keel_core::PrizeSlot> {
+    skin.prize_tiers_best_first()
+        .into_iter()
+        .filter(|t| t.stock > 0)
+        .map(|t| (t.id.clone(), keel_core::PrizeSlot::new(t.stock, t.has_cap, t.day_limit)))
+        .collect()
+}
+
 fn prize_slot_from_skin(skin: &SkinPack) -> (bool, keel_core::PrizeSlot) {
-    match skin.prize_tiers_best_first().first() {
+    match skin.prize_tiers_best_first().into_iter().find(|t| t.stock > 0) {
         // Skin prize tiers always count physical stock so stock == 0 never awards.
         Some(tier) => (
             true,
             keel_core::PrizeSlot::new(tier.stock, tier.has_cap, tier.day_limit),
         ),
-        None => (false, keel_core::PrizeSlot::new(0, false, 0)),
+        None => (!skin.prize_tiers.is_empty(), keel_core::PrizeSlot::new(0, false, 0)),
     }
 }
 
@@ -172,7 +184,7 @@ impl KeelSession {
             stocked,
             prize,
         );
-        Self {
+        let mut session = Self {
             skin,
             language,
             engine,
@@ -197,17 +209,55 @@ impl KeelSession {
             staff_status: String::new(),
             storage_warnings: Vec::new(),
             prizes_disabled_reason: None,
+            in_memory_prizes: std::collections::HashMap::new(),
             wall_clock_ms: system_epoch_ms,
             storage: None,
+        };
+        if !session.skin.prize_tiers.is_empty() {
+            session.disable_prizes(NO_DATA_DIR_REASON.into());
+        }
+        session
+    }
+
+    /// Explicitly enables in-memory prize awards (for tests and previews with
+    /// no database). Kiosk runs without lasting storage keep prizes disabled.
+    pub fn with_in_memory_prizes(mut self) -> Self {
+        self.prizes_disabled_reason = None;
+        self.storage_warnings.retain(|w| w != NO_DATA_DIR_REASON);
+        if self.staff_status == NO_DATA_DIR_REASON {
+            self.staff_status.clear();
+        }
+        self.in_memory_prizes = build_in_memory_slots(&self.skin);
+        self.sync_primary_in_memory_slot();
+        self
+    }
+
+    fn sync_primary_in_memory_slot(&mut self) {
+        if let Some(tier) = self
+            .skin
+            .prize_tiers_best_first()
+            .into_iter()
+            .find(|t| t.stock > 0)
+            && let Some(slot) = self.in_memory_prizes.get(&tier.id)
+        {
+            self.engine.stocked = true;
+            self.engine.prize = slot.clone();
+        } else {
+            self.engine.stocked = !self.skin.prize_tiers.is_empty();
+            self.engine.prize = keel_core::PrizeSlot::new(0, false, 0);
         }
     }
 
     /// Disables prize awards when lasting storage is unavailable, records the
     /// reason in `storage_warnings`, and displays it in `staff_status`.
     pub fn disable_prizes(&mut self, reason: String) {
-        self.storage_warnings.push(reason.clone());
+        self.storage_warnings.retain(|w| w != NO_DATA_DIR_REASON);
+        if !self.storage_warnings.contains(&reason) {
+            self.storage_warnings.push(reason.clone());
+        }
         self.staff_status = reason.clone();
         self.prizes_disabled_reason = Some(reason);
+        self.in_memory_prizes.clear();
         self.engine.stocked = true;
         self.engine.prize = keel_core::PrizeSlot::new(0, true, 0);
     }
@@ -230,6 +280,9 @@ impl KeelSession {
         wall_clock_ms: fn() -> u64,
     ) -> Result<Self, String> {
         let mut session = Self::with_assets(skin, models_dir);
+        session.prizes_disabled_reason = None;
+        session.storage_warnings.retain(|w| w != NO_DATA_DIR_REASON);
+        session.staff_status.clear();
         session.wall_clock_ms = wall_clock_ms;
         let now = wall_clock_ms();
         let storage = SessionStorage::open(
@@ -240,6 +293,9 @@ impl KeelSession {
             &mut session.storage_warnings,
         )?;
         storage.load_into(&mut session.engine, &session.skin)?;
+        if let Some(last_warn) = session.storage_warnings.last() {
+            session.staff_status = last_warn.clone();
+        }
         session.storage = Some(storage);
         Ok(session)
     }
@@ -425,13 +481,15 @@ impl KeelSession {
         self.last_prize_tier = None;
         let elapsed_ms = self.engine.elapsed_ms;
         let Some(storage) = self.storage.as_mut() else {
-            if self.prizes_disabled_reason.is_none()
-                && let Some(tier) = self.skin.prize_tiers_best_first().first()
-                && tier.stock > 0
-                && elapsed_ms <= tier.max_time_ms
-                && self.engine.try_award_prize()
-            {
-                self.last_prize_tier = Some(tier.id.clone());
+            if self.prizes_disabled_reason.is_none() {
+                let slots = &mut self.in_memory_prizes;
+                match crate::storage::award_best_tier(&self.skin, elapsed_ms, |cfg| {
+                    Ok(slots.get_mut(&cfg.id).is_some_and(|s| s.try_award(true)))
+                }) {
+                    Ok(tier) => self.last_prize_tier = tier,
+                    Err(e) => self.storage_warnings.push(format!("prize award failed: {e}")),
+                }
+                self.sync_primary_in_memory_slot();
             }
             return;
         };
@@ -501,6 +559,9 @@ impl KeelSession {
     /// Staff: refills every prize tier to its start stock (journalled when
     /// persisted). Today's wins are kept.
     pub fn staff_restock_prizes(&mut self) -> Result<(), String> {
+        if let Some(reason) = &self.prizes_disabled_reason {
+            return Err(format!("prizes disabled: {reason}"));
+        }
         match self.storage.as_mut() {
             Some(storage) => {
                 let now = (self.wall_clock_ms)();
@@ -508,7 +569,11 @@ impl KeelSession {
                 storage.load_prize(&mut self.engine, &self.skin)
             }
             None => {
+                for slot in self.in_memory_prizes.values_mut() {
+                    slot.refill_stock();
+                }
                 self.engine.refill_stock();
+                self.sync_primary_in_memory_slot();
                 Ok(())
             }
         }
@@ -530,10 +595,12 @@ impl KeelSession {
             storage.load_into(&mut self.engine, &self.skin)?;
         } else if self.prizes_disabled_reason.is_some() {
             self.engine.new_event();
+            self.in_memory_prizes.clear();
             self.engine.stocked = true;
             self.engine.prize = keel_core::PrizeSlot::new(0, true, 0);
         } else {
             self.engine.new_event();
+            self.in_memory_prizes = build_in_memory_slots(&self.skin);
             let (stocked, prize) = prize_slot_from_skin(&self.skin);
             self.engine.stocked = stocked;
             self.engine.prize = prize;
@@ -1827,7 +1894,7 @@ mod tests {
             has_cap: true,
             day_limit: 3,
         });
-        let mut session = KeelSession::new(skin);
+        let mut session = KeelSession::new(skin).with_in_memory_prizes();
         session.engine.track_length_mm = 40_000;
         session.autopedal_rpm_x10 = 600;
         session.engine.start(true);
@@ -1856,7 +1923,7 @@ mod tests {
             has_cap: true,
             day_limit: 3,
         });
-        let mut session = KeelSession::new(skin);
+        let mut session = KeelSession::new(skin).with_in_memory_prizes();
         session.engine.track_length_mm = 40_000;
         session.autopedal_rpm_x10 = 1_100;
         session.engine.start(true);
@@ -2126,7 +2193,7 @@ mod tests {
 
     #[test]
     fn staff_actions_without_storage_stay_in_memory() {
-        let mut session = KeelSession::new(prize_skin(3, true, 3, 60_000));
+        let mut session = KeelSession::new(prize_skin(3, true, 3, 60_000)).with_in_memory_prizes();
         assert!(!session.has_storage());
         assert!(session.export_staff_reports().is_err());
         assert!(session.engine.try_award_prize());

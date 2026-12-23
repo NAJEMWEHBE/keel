@@ -179,12 +179,31 @@ impl AndroidAppHandle {
         files_dir: &Path,
         models_dir: Option<&Path>,
     ) -> Self {
+        Self::with_storage_opt(width, height, skin_json, Some(files_dir), models_dir)
+    }
+
+    /// Like [`Self::with_storage`], also handling a missing/empty `files_dir`
+    /// by running without lasting storage and keeping prizes disabled.
+    pub fn with_storage_opt(
+        width: u32,
+        height: u32,
+        skin_json: Option<&str>,
+        files_dir: Option<&Path>,
+        models_dir: Option<&Path>,
+    ) -> Self {
         let skin = parse_skin(skin_json);
-        let session = match KeelSession::with_storage(skin.clone(), models_dir, files_dir) {
-            Ok(session) => session,
-            Err(e) => {
+        let session = match files_dir {
+            Some(dir) => match KeelSession::with_storage(skin.clone(), models_dir, dir) {
+                Ok(session) => session,
+                Err(e) => {
+                    let mut session = KeelSession::with_assets(skin, models_dir);
+                    session.disable_prizes(format!("storage disabled: {e}"));
+                    session
+                }
+            },
+            None => {
                 let mut session = KeelSession::with_assets(skin, models_dir);
-                session.disable_prizes(format!("storage disabled: {e}"));
+                session.disable_prizes("storage disabled: no files directory".into());
                 session
             }
         };
@@ -265,23 +284,13 @@ pub extern "system" fn Java_dev_keel_android_KeelNative_nativeCreateWithStorage(
     let files = read_jstring(&mut env, &files_dir).filter(|d| !d.is_empty());
     let models = read_jstring(&mut env, &models_dir).filter(|d| !d.is_empty());
     let (w, h) = (width.max(1) as u32, height.max(1) as u32);
-    let handle = match files {
-        Some(files) => AndroidAppHandle::with_storage(
-            w,
-            h,
-            skin.as_deref(),
-            Path::new(&files),
-            models.as_deref().map(Path::new),
-        ),
-        None => {
-            let mut session = KeelSession::with_assets(
-                parse_skin(skin.as_deref()),
-                models.as_deref().map(Path::new),
-            );
-            session.disable_prizes("storage disabled: no files directory".into());
-            AndroidAppHandle::from_session(w, h, session)
-        }
-    };
+    let handle = AndroidAppHandle::with_storage_opt(
+        w,
+        h,
+        skin.as_deref(),
+        files.as_deref().map(Path::new),
+        models.as_deref().map(Path::new),
+    );
     Box::into_raw(Box::new(Mutex::new(handle))) as jlong
 }
 

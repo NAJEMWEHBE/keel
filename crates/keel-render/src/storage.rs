@@ -5,7 +5,7 @@
 //! its prize slot, leaderboard, ride count, best time and next player id from
 //! the database, so a reboot or a crash restores the exact kiosk state.
 
-use keel_core::{LeaderboardEntry, PrizeSlot, RideEngine, SkinPack};
+use keel_core::{LeaderboardEntry, PrizeSlot, PrizeTierConfig, RideEngine, SkinPack};
 use keel_db::{EventStats, KeelDb, NewRide, PrizeTier, RideOutcome};
 use std::path::{Path, PathBuf};
 
@@ -93,6 +93,26 @@ fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
+/// Picks and awards the best (strictest `max_time_ms`) qualifying tier
+/// configured with `stock > 0` that `try_award` accepts. Both the SQLite
+/// store and the in-memory store share this function so they always make the
+/// same decision for the same input.
+pub(crate) fn award_best_tier(
+    skin: &SkinPack,
+    elapsed_ms: u64,
+    mut try_award: impl FnMut(&PrizeTierConfig) -> Result<bool, String>,
+) -> Result<Option<String>, String> {
+    for cfg in skin.prize_tiers_best_first() {
+        if cfg.stock == 0 || elapsed_ms > cfg.max_time_ms {
+            continue;
+        }
+        if try_award(cfg)? {
+            return Ok(Some(cfg.id.clone()));
+        }
+    }
+    Ok(None)
+}
+
 impl SessionStorage {
     /// Opens `<data_dir>/keel.db`, makes sure an event is active, and syncs
     /// the skin's prize tiers and today's prize day into it. Problems that do
@@ -129,6 +149,17 @@ impl SessionStorage {
     /// today's prize day for each of them.
     pub fn sync_tiers(&mut self, skin: &SkinPack, now_ms: u64, warnings: &mut Vec<String>) {
         for cfg in &skin.prize_tiers {
+            if cfg.max_time_ms == 0 {
+                warnings.push(format!("prize tier {:?} has max_time_ms 0; skipped", cfg.id));
+                continue;
+            }
+            if cfg.stock == 0 {
+                warnings.push(format!(
+                    "prize tier {:?} has stock 0; awards disabled",
+                    cfg.id
+                ));
+                continue;
+            }
             let tier = PrizeTier {
                 event_id: self.event_id.clone(),
                 id: cfg.id.clone(),
@@ -150,7 +181,10 @@ impl SessionStorage {
     /// already counting (or a clock that went back) is left untouched.
     pub fn roll_day(&mut self, skin: &SkinPack, now_ms: u64, warnings: &mut Vec<String>) {
         let day = utc_day_key(now_ms);
-        for cfg in &skin.prize_tiers {
+        for cfg in skin.prize_tiers_best_first() {
+            if cfg.stock == 0 {
+                continue;
+            }
             if let Err(e) = self.db.record_day_rollover(&self.event_id, &cfg.id, &day, now_ms)
                 && !matches!(e, keel_db::DbError::NotFound(_))
             {
@@ -159,11 +193,13 @@ impl SessionStorage {
         }
     }
 
-    /// The best skin tier (strictest `max_time_ms`) that exists in this event.
+    /// The best active skin tier (strictest `max_time_ms`, configured `stock > 0`)
+    /// that exists in this event.
     fn primary_tier<'a>(&self, skin: &'a SkinPack) -> Option<&'a str> {
         let stored = self.db.prize_tiers(&self.event_id).ok()?;
         skin.prize_tiers_best_first()
             .into_iter()
+            .filter(|t| t.stock > 0)
             .map(|t| t.id.as_str())
             .find(|id| stored.iter().any(|s| s.id == *id))
     }
@@ -193,7 +229,7 @@ impl SessionStorage {
             }
             None => {
                 engine.prize = PrizeSlot::new(0, false, 0);
-                engine.stocked = false;
+                engine.stocked = !skin.prize_tiers.is_empty();
             }
         }
         Ok(())
@@ -252,20 +288,16 @@ impl SessionStorage {
         now_ms: u64,
     ) -> Result<Option<String>, String> {
         let day = utc_day_key(now_ms);
-        for cfg in skin.prize_tiers_best_first() {
-            if elapsed_ms > cfg.max_time_ms {
-                continue;
-            }
+        award_best_tier(skin, elapsed_ms, |cfg| {
             match self
                 .db
                 .record_prize_award(&self.event_id, &cfg.id, ride_id, &day, now_ms)
             {
-                Ok(true) => return Ok(Some(cfg.id.clone())),
-                Ok(false) | Err(keel_db::DbError::NotFound(_)) => {}
-                Err(e) => return Err(err(e)),
+                Ok(awarded) => Ok(awarded),
+                Err(keel_db::DbError::NotFound(_)) => Ok(false),
+                Err(e) => Err(err(e)),
             }
-        }
-        Ok(None)
+        })
     }
 
     pub fn restock(&mut self, skin: &SkinPack, now_ms: u64) -> Result<(), String> {

@@ -99,9 +99,51 @@ fn failed_db_open_disables_stocked_and_capped_prizes_across_restarts() {
             "staff_status must explain why prizes are disabled, got {:?}",
             handle.session.staff_status
         );
+        // Opening staff menu must keep the reason visible.
+        handle.session.on_button(4, true);
+        assert!(
+            handle.session.staff_status.contains("storage disabled"),
+            "opening staff menu cleared the reason: {:?}",
+            handle.session.staff_status
+        );
+        // Starting a new event must not re-enable prizes.
+        handle.session.staff_new_event("After Failure").unwrap();
+        assert_eq!(
+            handle
+                .session
+                .engine
+                .prize
+                .left_for_slot(handle.session.engine.stocked),
+            0
+        );
+        handle.session.on_button(4, true);
+        finish_ride(&mut handle);
+        assert!(handle.session.last_prize_tier.is_none());
     }
 
     let _ = std::fs::remove_file(&blocker);
+}
+
+#[test]
+fn missing_files_dir_disables_prizes_and_reports_reason() {
+    let skin_json = custom_skin_json(2, true, 2);
+    let mut handle = AndroidAppHandle::with_storage_opt(1080, 1920, Some(&skin_json), None, None);
+    assert!(!handle.session.has_storage());
+    finish_ride(&mut handle);
+    assert!(
+        handle.session.last_prize_tier.is_none(),
+        "missing files_dir must disable prizes, got {:?}",
+        handle.session.last_prize_tier
+    );
+    assert!(handle.session.staff_status.contains("storage disabled"));
+    assert_eq!(
+        handle
+            .session
+            .engine
+            .prize
+            .left_for_slot(handle.session.engine.stocked),
+        0
+    );
 }
 
 #[test]

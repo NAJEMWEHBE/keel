@@ -115,9 +115,14 @@ impl SkinPack {
         }
     }
 
-    /// Prize tiers ordered best (strictest `max_time_ms`) first; ties keep skin order.
+    /// Prize tiers that can actually be won (`max_time_ms > 0`), ordered best
+    /// (strictest `max_time_ms`) first; ties keep skin order.
     pub fn prize_tiers_best_first(&self) -> Vec<&PrizeTierConfig> {
-        let mut tiers: Vec<&PrizeTierConfig> = self.prize_tiers.iter().collect();
+        let mut tiers: Vec<&PrizeTierConfig> = self
+            .prize_tiers
+            .iter()
+            .filter(|t| t.max_time_ms > 0)
+            .collect();
         tiers.sort_by_key(|t| t.max_time_ms);
         tiers
     }
