@@ -134,12 +134,12 @@ fn csv_formula_lead_and_safe_file_id_property() {
     let mut formula_hits = 0usize;
     let mut case_diff_hits = 0usize;
     let out_dir = TempDir::new("prop-export");
+    let mut db = KeelDb::open_in_memory().unwrap();
 
     for case in 0..80u64 {
         let lead = leads[rng.range(leads.len() as u64) as usize];
         let payload = format!("{lead}SUM(A{case}),\"x\"");
         let eid = format!("evt-{case}");
-        let mut db = KeelDb::open_in_memory().unwrap();
         db.start_new_event(&eid, "Test", "skin", 1_000, T0).unwrap();
         let mut r = ride(&eid, 1, 50_000, RideOutcome::Completed);
         r.skin_id = payload.clone();
@@ -158,7 +158,6 @@ fn csv_formula_lead_and_safe_file_id_property() {
     for case in 0..40u64 {
         let lower = format!("ev{case}ab");
         let upper = format!("ev{case}Ab");
-        let mut db = KeelDb::open_in_memory().unwrap();
         db.start_new_event(&lower, "L", "skin", 1_000, T0).unwrap();
         db.start_new_event(&upper, "U", "skin", 1_000, T0 + 1).unwrap();
         let pl = db.export_event_reports(&lower, out_dir.path()).unwrap();

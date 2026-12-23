@@ -80,3 +80,25 @@ Left in place (public library/kiosk/test API or unsure):
 
 - `RideEngine::zone_index`, `RideEngine::live_rank`, `CscFeature::supports_wheel`, `CscFeature::supports_crank_cadence`, `MeshData::load_gltf`, `OracleContext::run_trace`, `world::zone_for_progress`, `WorldScene::build_cathedral_showcase`, `KeelDb::{list_events, rides_for_event, upsert_skin, get_skin, pending_outbox, mark_outbox_synced, prize_award_for_ride}`, `KeelSession::has_storage`.
 - `mix3` (`world.rs`) and `lerp_rgb` (`renderer.rs`) overlap slightly, left untouched because PR #10/#11 modify both files.
+
+## Speed profile
+
+Slowest workspace crate build steps (warm dependencies, clean workspace crates, `cargo build --workspace --tests --timings -j 12`, total 5.96 s):
+
+1. `keel-render` lib (test): 4.02 s
+2. `keel-render` lib: 2.48 s
+3. `keel-android` lib (test): 1.77 s
+4. `keel-core` lib (test): 1.69 s
+5. `keel-render` `bug_properties` (test): 1.68 s
+
+Slowest individual tests (includes ~0.13–0.25 s `cargo test --exact` startup overhead):
+
+| Test | Before | After | Notes |
+| --- | ---: | ---: | --- |
+| `keel-core::hundred_thousand_command_trace_matches_js_reference` | 1.521 s | 1.521 s | Runs 3 Node processes + 100k trace (not weakened) |
+| `keel-render::renderer::tests::headless_renderer_produces_non_blank_portrait_frame` | 0.832 s | 0.832 s | GPU init + offscreen render + PNG encode |
+| `keel-db::journal_mirrors_keel_core_prize_slot_over_a_long_random_run` | 0.615 s | 0.615 s | 600 steps + 12 file reopens |
+| `keel-db::csv_formula_lead_and_safe_file_id_property` | 0.566 s | 0.517 s | Reused single in-memory `KeelDb` instead of 120 opens (`keel-db::bug_properties` suite: 0.54 s → 0.41 s) |
+| `keel-render::prize_max_time_limit_property` | 0.330 s | 0.330 s | 80 generated rides |
+
+No rendering behavior or shader code was changed.
