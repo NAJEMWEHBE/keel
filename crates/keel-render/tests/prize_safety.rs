@@ -1,0 +1,223 @@
+//! Tests for custom-skin prize safety: best-tier priority regardless of skin
+//! order, zero-stock refusal in both stores, and seeded property checks.
+
+use keel_core::{PrizeTierConfig, RideState, SkinPack};
+use keel_render::KeelSession;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const SEED: u64 = 0x5052_495a_4553_2026;
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let n = TEMP_SEQ.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "keel-prize-safety-{tag}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+    fn range(&mut self, upper: u64) -> u64 {
+        self.next_u64() % upper
+    }
+    fn bool(&mut self) -> bool {
+        (self.next_u64() & 1) == 1
+    }
+}
+
+fn tier(id: &str, max_time_ms: u64, stock: u64, has_cap: bool, day_limit: u64) -> PrizeTierConfig {
+    PrizeTierConfig {
+        id: id.into(),
+        label_en: id.into(),
+        label_ar: id.into(),
+        max_time_ms,
+        stock,
+        has_cap,
+        day_limit,
+    }
+}
+
+fn finish_ride(session: &mut KeelSession, clock: &mut u64, track_mm: u64, rpm_x10: u64) -> u64 {
+    session.engine.track_length_mm = track_mm;
+    session.autopedal_rpm_x10 = rpm_x10;
+    session.engine.start(true);
+    session.engine.begin_ride();
+    for _ in 0..500 {
+        *clock += 100;
+        session.tick(*clock);
+        if session.engine.state == RideState::Finish {
+            let elapsed = session.engine.elapsed_ms;
+            session.autopedal_rpm_x10 = 0;
+            session.engine.reset();
+            return elapsed;
+        }
+    }
+    panic!("ride did not finish");
+}
+
+#[test]
+fn bronze_listed_before_gold_still_awards_gold_when_earned() {
+    let dir = TempDir::new("tier-order");
+    let skin = SkinPack {
+        // Intentionally list the easiest tier first.
+        prize_tiers: vec![
+            tier("bronze", 60_000, 2, false, 0),
+            tier("gold", 15_000, 1, false, 0),
+        ],
+        ..SkinPack::default()
+    };
+    let mut clock = 0u64;
+    let mut session = KeelSession::with_storage(skin, None, &dir.0).unwrap();
+
+    // Fast ride qualifies for both -> gold must win.
+    let elapsed = finish_ride(&mut session, &mut clock, 30_000, 1_100);
+    assert!(elapsed <= 15_000);
+    assert_eq!(
+        session.last_prize_tier.as_deref(),
+        Some("gold"),
+        "best earned tier (gold) must beat bronze listed first"
+    );
+
+    // Gold is now out of stock -> next fast ride falls back to bronze.
+    let elapsed2 = finish_ride(&mut session, &mut clock, 30_000, 1_100);
+    assert!(elapsed2 <= 15_000);
+    assert_eq!(session.last_prize_tier.as_deref(), Some("bronze"));
+}
+
+#[test]
+fn zero_stock_with_daily_cap_never_awards_in_memory_or_storage() {
+    let skin = SkinPack {
+        prize_tiers: vec![tier("capped-empty", 60_000, 0, true, 5)],
+        ..SkinPack::default()
+    };
+
+    // In-memory store
+    let mut mem = KeelSession::new(skin.clone());
+    let mut clock = 0u64;
+    let elapsed = finish_ride(&mut mem, &mut clock, 30_000, 1_100);
+    assert!(elapsed <= 60_000);
+    assert!(
+        mem.last_prize_tier.is_none(),
+        "stock=0 with daily cap must never award in memory, got {:?}",
+        mem.last_prize_tier
+    );
+    assert_eq!(mem.engine.prize.won_today, 0);
+
+    // SQLite store
+    let dir = TempDir::new("zero-stock-db");
+    let mut db_session = KeelSession::with_storage(skin, None, &dir.0).unwrap();
+    let elapsed_db = finish_ride(&mut db_session, &mut clock, 30_000, 1_100);
+    assert!(elapsed_db <= 60_000);
+    assert!(
+        db_session.last_prize_tier.is_none(),
+        "stock=0 with daily cap must never award in SQLite, got {:?}",
+        db_session.last_prize_tier
+    );
+    assert_eq!(db_session.engine.prize.won_today, 0);
+}
+
+#[test]
+fn prize_safety_property_random_order_stock_caps_and_restarts() {
+    let mut rng = Rng::new(SEED ^ 0x42);
+
+    for run in 0..12u64 {
+        let dir = TempDir::new(&format!("prop-{run}"));
+        let mut tiers = vec![
+            tier("gold", 2_500, rng.range(4), rng.bool(), rng.range(3)),
+            tier("silver", 5_000, rng.range(4), rng.bool(), rng.range(3)),
+            tier("bronze", 60_000, rng.range(4), rng.bool(), rng.range(3)),
+        ];
+        // Shuffle tier order with Fisher-Yates.
+        for i in (1..tiers.len()).rev() {
+            let j = rng.range(i as u64 + 1) as usize;
+            tiers.swap(i, j);
+        }
+
+        // Independent shadow tracker keyed by tier id.
+        let mut remaining_stock = std::collections::HashMap::<String, u64>::new();
+        let mut won_today = std::collections::HashMap::<String, u64>::new();
+        let mut max_time = std::collections::HashMap::<String, u64>::new();
+        let mut caps = std::collections::HashMap::<String, (bool, u64)>::new();
+        for t in &tiers {
+            remaining_stock.insert(t.id.clone(), t.stock);
+            won_today.insert(t.id.clone(), 0);
+            max_time.insert(t.id.clone(), t.max_time_ms);
+            caps.insert(t.id.clone(), (t.has_cap, t.day_limit));
+        }
+
+        let skin = SkinPack {
+            prize_tiers: tiers,
+            ..SkinPack::default()
+        };
+        let mut clock = 0u64;
+        let mut session = KeelSession::with_storage(skin.clone(), None, &dir.0).unwrap();
+
+        for ride_idx in 0..10u64 {
+            if ride_idx > 0 && rng.range(3) == 0 {
+                // Simulate a kiosk restart reopening keel.db.
+                drop(session);
+                session = KeelSession::with_storage(skin.clone(), None, &dir.0).unwrap();
+            }
+            let (track_mm, rpm_x10) = match rng.range(3) {
+                0 => (20_000, 1_100), // fast (gold-eligible)
+                1 => (70_000, 1_100), // medium (silver-eligible)
+                _ => (90_000, 600),   // slow (bronze-eligible)
+            };
+            let elapsed = finish_ride(&mut session, &mut clock, track_mm, rpm_x10);
+
+            // Compute best available qualifying tier (strictest max_time_ms).
+            let mut candidates: Vec<&PrizeTierConfig> = skin
+                .prize_tiers
+                .iter()
+                .filter(|t| {
+                    let stock = remaining_stock[&t.id];
+                    let wins = won_today[&t.id];
+                    let (has_cap, day_limit) = caps[&t.id];
+                    elapsed <= t.max_time_ms && stock > 0 && (!has_cap || wins < day_limit)
+                })
+                .collect();
+            candidates.sort_by_key(|t| t.max_time_ms);
+            let expected = candidates.first().map(|t| t.id.as_str());
+
+            assert_eq!(
+                session.last_prize_tier.as_deref(),
+                expected,
+                "seed={SEED:#x} run={run} ride={ride_idx} elapsed={elapsed} order={:?}",
+                skin.prize_tiers
+                    .iter()
+                    .map(|t| (&t.id, t.max_time_ms))
+                    .collect::<Vec<_>>()
+            );
+            if let Some(id) = expected {
+                *remaining_stock.get_mut(id).unwrap() -= 1;
+                *won_today.get_mut(id).unwrap() += 1;
+            }
+        }
+    }
+}

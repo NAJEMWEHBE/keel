@@ -159,11 +159,11 @@ impl SessionStorage {
         }
     }
 
-    /// The first skin tier that exists in this event (the HUD's prize slot).
+    /// The best skin tier (strictest `max_time_ms`) that exists in this event.
     fn primary_tier<'a>(&self, skin: &'a SkinPack) -> Option<&'a str> {
         let stored = self.db.prize_tiers(&self.event_id).ok()?;
-        skin.prize_tiers
-            .iter()
+        skin.prize_tiers_best_first()
+            .into_iter()
             .map(|t| t.id.as_str())
             .find(|id| stored.iter().any(|s| s.id == *id))
     }
@@ -241,8 +241,9 @@ impl SessionStorage {
         self.db.record_ride(&ride).map_err(err)
     }
 
-    /// Tries each qualifying tier in skin order; the first award wins.
-    /// `UNIQUE(ride_id)` in the journal makes a second award impossible.
+    /// Tries each qualifying tier from best (strictest `max_time_ms`) to
+    /// easiest; the first available award wins. `UNIQUE(ride_id)` in the
+    /// journal makes a second award impossible.
     pub fn award(
         &mut self,
         skin: &SkinPack,
@@ -251,7 +252,7 @@ impl SessionStorage {
         now_ms: u64,
     ) -> Result<Option<String>, String> {
         let day = utc_day_key(now_ms);
-        for cfg in &skin.prize_tiers {
+        for cfg in skin.prize_tiers_best_first() {
             if elapsed_ms > cfg.max_time_ms {
                 continue;
             }

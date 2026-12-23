@@ -184,7 +184,7 @@ impl AndroidAppHandle {
             Ok(session) => session,
             Err(e) => {
                 let mut session = KeelSession::with_assets(skin, models_dir);
-                session.storage_warnings.push(format!("storage disabled: {e}"));
+                session.disable_prizes(format!("storage disabled: {e}"));
                 session
             }
         };
@@ -273,11 +273,14 @@ pub extern "system" fn Java_dev_keel_android_KeelNative_nativeCreateWithStorage(
             Path::new(&files),
             models.as_deref().map(Path::new),
         ),
-        None => AndroidAppHandle::from_session(
-            w,
-            h,
-            KeelSession::with_assets(parse_skin(skin.as_deref()), models.as_deref().map(Path::new)),
-        ),
+        None => {
+            let mut session = KeelSession::with_assets(
+                parse_skin(skin.as_deref()),
+                models.as_deref().map(Path::new),
+            );
+            session.disable_prizes("storage disabled: no files directory".into());
+            AndroidAppHandle::from_session(w, h, session)
+        }
     };
     Box::into_raw(Box::new(Mutex::new(handle))) as jlong
 }

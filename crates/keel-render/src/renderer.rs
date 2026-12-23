@@ -130,15 +130,18 @@ pub struct KeelSession {
     pub staff_status: String,
     /// Storage problems that did not stop the kiosk.
     pub storage_warnings: Vec<String>,
+    /// Set when lasting storage is unavailable so stocked/capped prizes stay off.
+    prizes_disabled_reason: Option<String>,
     /// Wall clock (epoch ms) for ride timestamps and prize days.
     pub wall_clock_ms: fn() -> u64,
     storage: Option<SessionStorage>,
 }
 
 fn prize_slot_from_skin(skin: &SkinPack) -> (bool, keel_core::PrizeSlot) {
-    match skin.prize_tiers.first() {
+    match skin.prize_tiers_best_first().first() {
+        // Skin prize tiers always count physical stock so stock == 0 never awards.
         Some(tier) => (
-            tier.stock > 0,
+            true,
             keel_core::PrizeSlot::new(tier.stock, tier.has_cap, tier.day_limit),
         ),
         None => (false, keel_core::PrizeSlot::new(0, false, 0)),
@@ -193,9 +196,20 @@ impl KeelSession {
             last_prize_tier: None,
             staff_status: String::new(),
             storage_warnings: Vec::new(),
+            prizes_disabled_reason: None,
             wall_clock_ms: system_epoch_ms,
             storage: None,
         }
+    }
+
+    /// Disables prize awards when lasting storage is unavailable, records the
+    /// reason in `storage_warnings`, and displays it in `staff_status`.
+    pub fn disable_prizes(&mut self, reason: String) {
+        self.storage_warnings.push(reason.clone());
+        self.staff_status = reason.clone();
+        self.prizes_disabled_reason = Some(reason);
+        self.engine.stocked = true;
+        self.engine.prize = keel_core::PrizeSlot::new(0, true, 0);
     }
 
     /// A session persisted in `<data_dir>/keel.db`.
@@ -323,7 +337,7 @@ impl KeelSession {
             }
             BUTTON_STAFF_MENU => {
                 self.staff_menu_open = true;
-                self.staff_status.clear();
+                self.staff_status = self.prizes_disabled_reason.clone().unwrap_or_default();
             }
             BUTTON_LEFT | BUTTON_RIGHT if self.engine.state == RideState::Attract => {
                 self.language = self.language.toggle();
@@ -411,8 +425,9 @@ impl KeelSession {
         self.last_prize_tier = None;
         let elapsed_ms = self.engine.elapsed_ms;
         let Some(storage) = self.storage.as_mut() else {
-            if let Some(tier) = self.skin.prize_tiers.first()
-                && (self.engine.stocked || self.engine.prize.has_cap)
+            if self.prizes_disabled_reason.is_none()
+                && let Some(tier) = self.skin.prize_tiers_best_first().first()
+                && tier.stock > 0
                 && elapsed_ms <= tier.max_time_ms
                 && self.engine.try_award_prize()
             {
@@ -513,6 +528,10 @@ impl KeelSession {
             )?;
             self.engine.new_event();
             storage.load_into(&mut self.engine, &self.skin)?;
+        } else if self.prizes_disabled_reason.is_some() {
+            self.engine.new_event();
+            self.engine.stocked = true;
+            self.engine.prize = keel_core::PrizeSlot::new(0, true, 0);
         } else {
             self.engine.new_event();
             let (stocked, prize) = prize_slot_from_skin(&self.skin);

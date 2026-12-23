@@ -114,6 +114,13 @@ impl SkinPack {
             Language::Ar => &z.ar,
         }
     }
+
+    /// Prize tiers ordered best (strictest `max_time_ms`) first; ties keep skin order.
+    pub fn prize_tiers_best_first(&self) -> Vec<&PrizeTierConfig> {
+        let mut tiers: Vec<&PrizeTierConfig> = self.prize_tiers.iter().collect();
+        tiers.sort_by_key(|t| t.max_time_ms);
+        tiers
+    }
 }
 
 #[cfg(test)]
