@@ -147,6 +147,82 @@ fn missing_files_dir_disables_prizes_and_reports_reason() {
 }
 
 #[test]
+fn refused_skin_uses_default_warns_staff_and_disables_prizes() {
+    let dir =
+        std::env::temp_dir().join(format!("keel-android-refused-skin-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Duplicate tier ids -> default skin + warning in drawn overlay + prizes off.
+    let dup_json = r#"{
+  "id": "client-skin",
+  "brand_en": "CLIENT",
+  "brand_ar": "عميل",
+  "title_en": "CLIENT RUN",
+  "title_ar": "سباق",
+  "subtitle_en": "GO",
+  "subtitle_ar": "انطلق",
+  "default_language": "en",
+  "hull_color": [1.0, 0.0, 0.0],
+  "accent_color": [0.0, 1.0, 0.0],
+  "glow_color": [0.0, 0.0, 1.0],
+  "surface_water_color": [0.0, 0.3, 0.5],
+  "abyss_water_color": [0.0, 0.0, 0.1],
+  "logo_path": null,
+  "zones": [{"en": "Z1", "ar": "ز١"}],
+  "prize_tiers": [
+    {"id": "dup", "label_en": "A", "label_ar": "أ", "max_time_ms": 60000, "stock": 2, "has_cap": false, "day_limit": 0},
+    {"id": "dup", "label_en": "B", "label_ar": "ب", "max_time_ms": 15000, "stock": 1, "has_cap": false, "day_limit": 0}
+  ]
+}"#;
+    let (dup_skin, dup_warn) = keel_android::parse_skin_with_warning(Some(dup_json));
+    assert_eq!(dup_skin.id, keel_core::SkinPack::default().id);
+    assert!(
+        dup_warn
+            .as_deref()
+            .is_some_and(|w| w.starts_with("SKIN REFUSED:") && w.contains("dup")),
+        "expected SKIN REFUSED warning for dup ids, got {dup_warn:?}"
+    );
+    let mut handle = AndroidAppHandle::with_storage(1080, 1920, Some(dup_json), &dir, None);
+    assert_eq!(handle.session.skin.id, keel_core::SkinPack::default().id);
+    handle.session.on_button(4, true);
+    let overlay = handle.session.overlay_commands(1080, 1920);
+    assert!(
+        overlay.contains("SKIN REFUSED:"),
+        "staff menu overlay must show SKIN REFUSED for dup ids: {overlay}"
+    );
+    finish_ride(&mut handle);
+    assert!(handle.session.last_prize_tier.is_none());
+
+    // 2. Broken JSON -> default skin + warning in drawn overlay.
+    let (bad_skin, bad_warn) = keel_android::parse_skin_with_warning(Some("{not-json"));
+    assert_eq!(bad_skin.id, keel_core::SkinPack::default().id);
+    assert!(
+        bad_warn
+            .as_deref()
+            .is_some_and(|w| w.starts_with("SKIN REFUSED:"))
+    );
+    let mut bad_handle = AndroidAppHandle::with_storage(1080, 1920, Some("{not-json"), &dir, None);
+    bad_handle.session.on_button(4, true);
+    let bad_overlay = bad_handle.session.overlay_commands(1080, 1920);
+    assert!(
+        bad_overlay.contains("SKIN REFUSED:"),
+        "staff menu overlay must show SKIN REFUSED for broken JSON: {bad_overlay}"
+    );
+
+    // 3. Valid skin -> no warning.
+    let good_json = custom_skin_json(2, false, 0);
+    let (good_skin, good_warn) = keel_android::parse_skin_with_warning(Some(&good_json));
+    assert_eq!(good_skin.id, "custom-prize");
+    assert!(
+        good_warn.is_none(),
+        "valid skin must not warn: {good_warn:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn failed_db_open_with_zero_stock_and_cap_never_awards() {
     let blocker = blocker_path("stock0");
     let files_dir = blocker.join("files");

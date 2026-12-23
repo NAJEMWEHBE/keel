@@ -143,6 +143,31 @@ const NO_DATA_DIR_REASON: &str = "storage disabled: no data directory";
 const STAFF_PRIZES_RESTOCKED: &str = "PRIZES RESTOCKED";
 const STAFF_NOTHING_TO_RESTOCK: &str = "NOTHING TO RESTOCK";
 
+pub const STAFF_STATUS_MAX_CHARS: usize = 96;
+
+/// Formats staff warnings into one bounded line: empty when none, the first
+/// warning when one, or `<first> (+N MORE)` when several, capped at
+/// [`STAFF_STATUS_MAX_CHARS`] characters while preserving the suffix.
+pub fn format_staff_warnings(warnings: &[String]) -> String {
+    let Some(first) = warnings.first() else {
+        return String::new();
+    };
+    let more = warnings.len() - 1;
+    let suffix = if more > 0 {
+        format!(" (+{more} MORE)")
+    } else {
+        String::new()
+    };
+    let budget = STAFF_STATUS_MAX_CHARS.saturating_sub(suffix.chars().count());
+    let head: String = if first.chars().count() > budget {
+        let keep = budget.saturating_sub(3);
+        format!("{}...", first.chars().take(keep).collect::<String>())
+    } else {
+        first.clone()
+    };
+    format!("{head}{suffix}")
+}
+
 fn build_in_memory_slots(skin: &SkinPack) -> std::collections::HashMap<String, keel_core::PrizeSlot> {
     skin.prize_tiers_best_first()
         .into_iter()
@@ -254,9 +279,7 @@ impl KeelSession {
     /// reason in `storage_warnings`, and displays it in `staff_status`.
     pub fn disable_prizes(&mut self, reason: String) {
         self.storage_warnings.retain(|w| w != NO_DATA_DIR_REASON);
-        if !self.storage_warnings.contains(&reason) {
-            self.storage_warnings.push(reason.clone());
-        }
+        crate::storage::push_warning_once(&mut self.storage_warnings, reason.clone());
         self.staff_status = reason.clone();
         self.prizes_disabled_reason = Some(reason);
         self.in_memory_prizes.clear();
@@ -304,14 +327,11 @@ impl KeelSession {
         if let Some(reason) = &self.prizes_disabled_reason {
             return reason.clone();
         }
-        self.storage_warnings.join(" | ")
+        format_staff_warnings(&self.storage_warnings)
     }
 
     fn has_restockable_prizes(&self) -> bool {
-        self.skin
-            .prize_tiers_best_first()
-            .into_iter()
-            .any(|t| t.stock > 0)
+        self.skin.prize_tiers.iter().any(|t| t.stock > 0)
     }
 
     pub fn has_storage(&self) -> bool {
@@ -502,7 +522,10 @@ impl KeelSession {
                     Ok(slots.get_mut(&cfg.id).is_some_and(|s| s.try_award(true)))
                 }) {
                     Ok(tier) => self.last_prize_tier = tier,
-                    Err(e) => self.storage_warnings.push(format!("prize award failed: {e}")),
+                    Err(e) => crate::storage::push_warning_once(
+                        &mut self.storage_warnings,
+                        format!("prize award failed: {e}"),
+                    ),
                 }
                 self.sync_primary_in_memory_slot();
             }
@@ -521,7 +544,10 @@ impl KeelSession {
             Ok(id) => id,
             Err(e) => {
                 // Never award a prize for a ride the database did not keep.
-                self.storage_warnings.push(format!("ride not saved: {e}"));
+                crate::storage::push_warning_once(
+                    &mut self.storage_warnings,
+                    format!("ride not saved: {e}"),
+                );
                 return;
             }
         };
@@ -529,17 +555,26 @@ impl KeelSession {
         storage.roll_day(&self.skin, now, &mut self.storage_warnings);
         match storage.award(&self.skin, ride_id, elapsed_ms, now) {
             Ok(tier) => self.last_prize_tier = tier,
-            Err(e) => self.storage_warnings.push(format!("prize award failed: {e}")),
+            Err(e) => crate::storage::push_warning_once(
+                &mut self.storage_warnings,
+                format!("prize award failed: {e}"),
+            ),
         }
         if let Err(e) = storage.load_prize(&mut self.engine, &self.skin) {
-            self.storage_warnings.push(format!("prize reload failed: {e}"));
+            crate::storage::push_warning_once(
+                &mut self.storage_warnings,
+                format!("prize reload failed: {e}"),
+            );
         }
         match storage.leaderboard() {
             Ok(board) => {
                 self.engine.leaderboard = board;
                 self.engine.last_finish_rank = self.engine.rank_of(player_id, elapsed_ms);
             }
-            Err(e) => self.storage_warnings.push(format!("leaderboard reload failed: {e}")),
+            Err(e) => crate::storage::push_warning_once(
+                &mut self.storage_warnings,
+                format!("leaderboard reload failed: {e}"),
+            ),
         }
     }
 
@@ -558,7 +593,10 @@ impl KeelSession {
             now,
         ) {
             Ok(id) => self.last_ride_id = Some(id),
-            Err(e) => self.storage_warnings.push(format!("abandoned ride not saved: {e}")),
+            Err(e) => crate::storage::push_warning_once(
+                &mut self.storage_warnings,
+                format!("abandoned ride not saved: {e}"),
+            ),
         }
     }
 

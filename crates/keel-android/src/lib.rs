@@ -165,7 +165,13 @@ pub struct AndroidAppHandle {
 
 impl AndroidAppHandle {
     pub fn new(width: u32, height: u32, skin_json: Option<&str>) -> Self {
-        Self::from_session(width, height, KeelSession::new(parse_skin(skin_json)))
+        let (skin, skin_warning) = parse_skin_with_warning(skin_json);
+        let mut session = KeelSession::new(skin);
+        if let Some(warning) = skin_warning {
+            eprintln!("{warning}");
+            session.disable_prizes(warning);
+        }
+        Self::from_session(width, height, session)
     }
 
     /// A kiosk handle persisted in `<files_dir>/keel.db`, with the sculpted
@@ -191,8 +197,8 @@ impl AndroidAppHandle {
         files_dir: Option<&Path>,
         models_dir: Option<&Path>,
     ) -> Self {
-        let skin = parse_skin(skin_json);
-        let session = match files_dir {
+        let (skin, skin_warning) = parse_skin_with_warning(skin_json);
+        let mut session = match files_dir {
             Some(dir) => match KeelSession::with_storage(skin.clone(), models_dir, dir) {
                 Ok(session) => session,
                 Err(e) => {
@@ -207,6 +213,10 @@ impl AndroidAppHandle {
                 session
             }
         };
+        if let Some(warning) = skin_warning {
+            eprintln!("{warning}");
+            session.disable_prizes(warning);
+        }
         Self::from_session(width, height, session)
     }
 
@@ -228,10 +238,16 @@ impl AndroidAppHandle {
     }
 }
 
-fn parse_skin(skin_json: Option<&str>) -> SkinPack {
-    skin_json
-        .and_then(|s| SkinPack::from_json_str(s).ok())
-        .unwrap_or_default()
+/// Parses a skin JSON string, falling back to the default skin on error so
+/// the screen never goes blank while preserving the refusal reason.
+pub fn parse_skin_with_warning(skin_json: Option<&str>) -> (SkinPack, Option<String>) {
+    match skin_json {
+        None => (SkinPack::default(), None),
+        Some(raw) => match SkinPack::from_json_str(raw) {
+            Ok(skin) => (skin, None),
+            Err(e) => (SkinPack::default(), Some(format!("SKIN REFUSED: {e}"))),
+        },
+    }
 }
 
 fn read_jstring(env: &mut JNIEnv, value: &JString) -> Option<String> {

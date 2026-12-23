@@ -379,8 +379,8 @@ fn staff_menu_overlay_shows_all_boot_warnings_not_only_last() {
     session.on_button(keel_render::renderer::BUTTON_STAFF_MENU, true);
     let overlay = session.overlay_commands(2160, 3840);
     assert!(
-        overlay.contains("gold") && overlay.contains("silver"),
-        "staff menu overlay must show every boot warning, got: {overlay}"
+        overlay.contains("gold") && overlay.contains("(+1 MORE)"),
+        "staff menu overlay must show first warning plus (+1 MORE), got: {overlay}"
     );
 }
 
@@ -434,6 +434,103 @@ fn restock_when_every_tier_stock_is_zero_says_nothing_to_restock() {
     assert_eq!(
         session.staff_status, "NOTHING TO RESTOCK",
         "restocking with every tier at stock 0 must not claim PRIZES RESTOCKED"
+    );
+}
+
+#[test]
+fn warnings_are_deduplicated_across_new_events() {
+    let dir = TempDir::new("dedup-warnings");
+    let skin = SkinPack {
+        prize_tiers: vec![tier("gold", 60_000, 0, false, 0)],
+        ..SkinPack::default()
+    };
+    let mut session = KeelSession::with_storage(skin, None, &dir.0).unwrap();
+    assert_eq!(session.storage_warnings.len(), 1);
+    for i in 0..5 {
+        session.staff_new_event(&format!("Event {i}")).unwrap();
+    }
+    assert_eq!(
+        session.storage_warnings.len(),
+        1,
+        "repeated identical warnings must not pile up: {:?}",
+        session.storage_warnings
+    );
+}
+
+#[test]
+fn format_staff_warnings_bounds_length_and_counts_property() {
+    assert_eq!(keel_render::renderer::format_staff_warnings(&[]), "");
+    let cap = keel_render::renderer::STAFF_STATUS_MAX_CHARS;
+    for n in 1..=200usize {
+        let first = format!("WARN-{n}-{}", "X".repeat((n * 3) % 140));
+        let mut warnings = vec![first.clone()];
+        for i in 1..n {
+            warnings.push(format!("extra warning {i}"));
+        }
+        let line = keel_render::renderer::format_staff_warnings(&warnings);
+        let len = line.chars().count();
+        assert!(!line.is_empty(), "n={n}: status line must not be empty");
+        assert!(
+            len <= cap,
+            "n={n}: line len {len} exceeded cap {cap}: {line:?}"
+        );
+        let prefix = format!("WARN-{n}-");
+        assert!(
+            line.starts_with(&prefix),
+            "n={n}: first warning prefix {prefix:?} lost in {line:?}"
+        );
+        if n > 1 {
+            let suffix = format!("(+{} MORE)", n - 1);
+            assert!(
+                line.ends_with(&suffix),
+                "n={n}: expected suffix {suffix:?} in {line:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn lone_zero_time_tier_with_stock_is_not_nothing_to_restock() {
+    let dir = TempDir::new("zero-time-restock");
+    let skin = SkinPack {
+        prize_tiers: vec![tier("impossible", 0, 5, false, 0)],
+        ..SkinPack::default()
+    };
+    let mut session = KeelSession::with_storage(skin, None, &dir.0).unwrap();
+    session.on_button(keel_render::renderer::BUTTON_STAFF_MENU, true);
+    session.on_button(keel_render::renderer::BUTTON_LEFT, true);
+    assert_ne!(
+        session.staff_status, "NOTHING TO RESTOCK",
+        "tier with stock 5 must not report NOTHING TO RESTOCK"
+    );
+}
+
+#[test]
+fn one_empty_tier_does_not_block_restock_of_other_tiers() {
+    let dir = TempDir::new("one-empty-restock");
+    let skin = SkinPack {
+        prize_tiers: vec![
+            tier("gold", 15_000, 0, false, 0),
+            tier("bronze", 60_000, 1, false, 0),
+        ],
+        ..SkinPack::default()
+    };
+    let mut clock = 0u64;
+    let mut session = KeelSession::with_storage(skin, None, &dir.0).unwrap();
+    finish_ride(&mut session, &mut clock, 20_000, 1_100);
+    assert_eq!(session.last_prize_tier.as_deref(), Some("bronze"));
+    finish_ride(&mut session, &mut clock, 20_000, 1_100);
+    assert_eq!(session.last_prize_tier, None);
+
+    session.on_button(keel_render::renderer::BUTTON_STAFF_MENU, true);
+    session.on_button(keel_render::renderer::BUTTON_LEFT, true);
+    assert_eq!(session.staff_status, "PRIZES RESTOCKED");
+
+    finish_ride(&mut session, &mut clock, 20_000, 1_100);
+    assert_eq!(
+        session.last_prize_tier.as_deref(),
+        Some("bronze"),
+        "restock must refill bronze even though gold has stock 0"
     );
 }
 

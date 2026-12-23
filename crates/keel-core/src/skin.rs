@@ -103,6 +103,9 @@ impl SkinPack {
         let pack: Self = serde_json::from_str(json)?;
         let mut seen = std::collections::HashSet::with_capacity(pack.prize_tiers.len());
         for tier in &pack.prize_tiers {
+            if tier.id.trim().is_empty() {
+                return Err(serde::de::Error::custom("prize tier id must not be empty"));
+            }
             if !seen.insert(tier.id.as_str()) {
                 return Err(serde::de::Error::custom(format!(
                     "duplicate prize tier id {:?}",

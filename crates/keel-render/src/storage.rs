@@ -93,6 +93,13 @@ fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
+/// Appends `warning` only if an identical line is not already present.
+pub(crate) fn push_warning_once(warnings: &mut Vec<String>, warning: String) {
+    if !warnings.contains(&warning) {
+        warnings.push(warning);
+    }
+}
+
 /// Picks and awards the best (strictest `max_time_ms`) qualifying tier
 /// configured with `stock > 0` that `try_award` accepts. Both the SQLite
 /// store and the in-memory store share this function so they always make the
@@ -150,14 +157,17 @@ impl SessionStorage {
     pub fn sync_tiers(&mut self, skin: &SkinPack, now_ms: u64, warnings: &mut Vec<String>) {
         for cfg in &skin.prize_tiers {
             if cfg.max_time_ms == 0 {
-                warnings.push(format!("prize tier {:?} has max_time_ms 0; skipped", cfg.id));
+                push_warning_once(
+                    warnings,
+                    format!("prize tier {:?} has max_time_ms 0; skipped", cfg.id),
+                );
                 continue;
             }
             if cfg.stock == 0 {
-                warnings.push(format!(
-                    "prize tier {:?} has stock 0; awards disabled",
-                    cfg.id
-                ));
+                push_warning_once(
+                    warnings,
+                    format!("prize tier {:?} has stock 0; awards disabled", cfg.id),
+                );
                 continue;
             }
             let tier = PrizeTier {
@@ -171,7 +181,10 @@ impl SessionStorage {
                 day_limit: cfg.day_limit,
             };
             if let Err(e) = self.db.upsert_prize_tier(&tier) {
-                warnings.push(format!("prize tier {:?} kept as stored: {e}", cfg.id));
+                push_warning_once(
+                    warnings,
+                    format!("prize tier {:?} kept as stored: {e}", cfg.id),
+                );
             }
         }
         self.roll_day(skin, now_ms, warnings);
@@ -188,7 +201,7 @@ impl SessionStorage {
             if let Err(e) = self.db.record_day_rollover(&self.event_id, &cfg.id, &day, now_ms)
                 && !matches!(e, keel_db::DbError::NotFound(_))
             {
-                warnings.push(format!("prize day for {:?}: {e}", cfg.id));
+                push_warning_once(warnings, format!("prize day for {:?}: {e}", cfg.id));
             }
         }
     }

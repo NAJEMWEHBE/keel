@@ -95,3 +95,21 @@ fn skin_rejects_duplicate_prize_tier_ids_and_accepts_unique() {
     assert_eq!(valid_hits, 100);
     assert_eq!(dup_hits, 100);
 }
+
+#[test]
+fn skin_rejects_blank_prize_tier_id() {
+    for bad_id in ["", "   ", "\t\n"] {
+        let skin = SkinPack {
+            prize_tiers: vec![tier(bad_id.into(), 60_000, 3)],
+            ..SkinPack::default()
+        };
+        let json = serde_json::to_string(&skin).unwrap();
+        let err = SkinPack::from_json_str(&json)
+            .expect_err(&format!("blank tier id {bad_id:?} must be rejected"))
+            .to_string();
+        assert!(
+            err.to_ascii_lowercase().contains("empty"),
+            "unexpected error for blank tier id {bad_id:?}: {err}"
+        );
+    }
+}
