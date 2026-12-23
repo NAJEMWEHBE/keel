@@ -167,23 +167,6 @@ impl MeshData {
         }
     }
 
-    pub fn push_octahedron(&mut self, center: Vec3, scale: Vec3, color: [f32; 3], emissive: f32) {
-        let top = center + Vec3::new(0.0, scale.y, 0.0);
-        let bot = center + Vec3::new(0.0, -scale.y, 0.0);
-        let ring = [
-            center + Vec3::new(scale.x, 0.0, 0.0),
-            center + Vec3::new(0.0, 0.0, scale.z),
-            center + Vec3::new(-scale.x, 0.0, 0.0),
-            center + Vec3::new(0.0, 0.0, -scale.z),
-        ];
-        for i in 0..4 {
-            let a = ring[i];
-            let b = ring[(i + 1) % 4];
-            self.push_tri(top, b, a, color, emissive);
-            self.push_tri(bot, a, b, color, emissive);
-        }
-    }
-
     pub fn push_tri(&mut self, a: Vec3, b: Vec3, c: Vec3, color: [f32; 3], emissive: f32) {
         let n = (b - a).cross(c - a).normalize_or_zero();
         let t = default_tangent(n);

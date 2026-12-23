@@ -8,8 +8,10 @@ use keel_core::{LeaderboardEntry, PrizeSlot, RideEngine, SkinPack, SplineTrack};
 
 #[test]
 fn progress_fraction_zero_track_length_is_finite_not_nan() {
-    let mut engine = RideEngine::default();
-    engine.track_length_mm = 0;
+    let mut engine = RideEngine {
+        track_length_mm: 0,
+        ..RideEngine::default()
+    };
     for dist in [0u64, 1, 1_000, MAX_COUNTER] {
         engine.distance_mm = dist;
         let p = engine.progress_fraction();

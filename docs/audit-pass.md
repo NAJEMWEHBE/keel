@@ -68,3 +68,15 @@ Checked via `crates/keel-core/tests/hidden_rules.rs` and `crates/keel-db/tests/h
   - `utc_day_key` produces 5+ digit years past `9999-12-31`, which `require_day_key` (`YYYY-MM-DD`) rejects.
   - `KeelDb::event_stats` returns `max_player.saturating_add(1)` (`10^15 + 1` at ceiling), clamped back to `10^15` by `storage.rs`.
   - `SplineTrack::straight_corridor(length, segments)` accepts zero or non-finite lengths without validation (degenerate track).
+
+## Cut (dead / duplicate code)
+
+Removed (verified via repository-wide search across Rust, Java, WGSL, build scripts, examples, docs, and open PRs #10/#11):
+
+- `MeshData::push_octahedron` (`crates/keel-core/src/mesh.rs`, 17 lines removed — zero references anywhere in the repo, tests, examples, Android, or PR #10/#11; note PR #11 modifies `mesh.rs` at different line ranges: 1–4, 202–211, 575–581).
+- Duplicated `JNIEnv::get_string` conversion blocks in `nativeCreate` and `nativeOnSensorState` (`crates/keel-android/src/lib.rs`, net −12 lines by reusing the existing `read_jstring` helper).
+
+Left in place (public library/kiosk/test API or unsure):
+
+- `RideEngine::zone_index`, `RideEngine::live_rank`, `CscFeature::supports_wheel`, `CscFeature::supports_crank_cadence`, `MeshData::load_gltf`, `OracleContext::run_trace`, `world::zone_for_progress`, `WorldScene::build_cathedral_showcase`, `KeelDb::{list_events, rides_for_event, upsert_skin, get_skin, pending_outbox, mark_outbox_synced, prize_award_for_ride}`, `KeelSession::has_storage`.
+- `mix3` (`world.rs`) and `lerp_rgb` (`renderer.rs`) overlap slightly, left untouched because PR #10/#11 modify both files.

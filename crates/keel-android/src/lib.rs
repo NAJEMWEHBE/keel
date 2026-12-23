@@ -242,13 +242,7 @@ pub extern "system" fn Java_dev_keel_android_KeelNative_nativeCreate(
     height: jint,
     skin_json: JString,
 ) -> jlong {
-    let json_opt = if skin_json.is_null() {
-        None
-    } else {
-        env.get_string(&skin_json)
-            .ok()
-            .map(|s| s.to_string_lossy().into_owned())
-    };
+    let json_opt = read_jstring(&mut env, &skin_json);
     let app = Box::new(Mutex::new(AndroidAppHandle::new(
         width.max(1) as u32,
         height.max(1) as u32,
@@ -425,13 +419,7 @@ pub extern "system" fn Java_dev_keel_android_KeelNative_nativeOnSensorState(
     state_code: jint,
     sensor_name: JString,
 ) {
-    let name = if sensor_name.is_null() {
-        String::new()
-    } else {
-        env.get_string(&sensor_name)
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default()
-    };
+    let name = read_jstring(&mut env, &sensor_name).unwrap_or_default();
     with_handle(handle, |app| {
         app.session
             .on_sensor_state(SensorState::from_code(state_code), name);
