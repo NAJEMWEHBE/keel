@@ -130,8 +130,8 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         .to_os_string();
     tmp_name.push(".tmp");
     let tmp = path.with_file_name(tmp_name);
+    let mut file = fs::File::create(&tmp)?;
     let result = (|| -> Result<()> {
-        let mut file = fs::File::create(&tmp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);

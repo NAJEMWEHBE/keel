@@ -61,7 +61,7 @@ impl SplineTrack {
     }
 
     pub fn sample_position(&self, t: f32) -> Vec3 {
-        let clamped = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
+        let clamped = if t.is_nan() { 0.0 } else { t.clamp(0.0, 1.0) };
         let n = self.points.len() - 1;
         let scaled = clamped * n as f32;
         let idx = (scaled.floor() as usize).min(n - 1);

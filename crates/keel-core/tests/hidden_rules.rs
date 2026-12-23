@@ -4,7 +4,7 @@
 use keel_core::brain::MAX_COUNTER;
 use keel_core::csc::{CadenceTracker, MAX_VALID_RPM_X10};
 use keel_core::world::{zone_for_progress, zone_tint};
-use keel_core::{LeaderboardEntry, PrizeSlot, RideEngine, SkinPack, SplineTrack};
+use keel_core::{PrizeSlot, RideEngine, RideState, SkinPack, SplineTrack};
 
 #[test]
 fn progress_fraction_zero_track_length_is_finite_not_nan() {
@@ -33,10 +33,21 @@ fn spline_sample_position_and_frame_handle_non_finite_t() {
         );
         let f = track.sample_frame(bad);
         assert!(
-            f.position.is_finite() && f.forward.is_finite() && f.right.is_finite() && f.up.is_finite(),
+            f.position.is_finite()
+                && f.forward.is_finite()
+                && f.right.is_finite()
+                && f.up.is_finite(),
             "sample_frame({bad}) produced non-finite frame {f:?}"
         );
     }
+    assert_eq!(
+        track.sample_position(f32::INFINITY),
+        track.sample_position(1.0)
+    );
+    assert_eq!(
+        track.sample_position(f32::NEG_INFINITY),
+        track.sample_position(0.0)
+    );
 }
 
 #[test]
@@ -53,13 +64,24 @@ fn csc_rollover_exhaustive_near_uint16_boundary() {
                     let mut tracker = CadenceTracker::new();
                     tracker.on_crank_sample(r0, t0, 1_000);
                     let rpm = tracker.on_crank_sample(r1, t1, 2_000);
+                    let expected = if dr == 0 || dt == 0 {
+                        0
+                    } else {
+                        let num = u64::from(dr) * 614_400;
+                        if num <= MAX_VALID_RPM_X10 * u64::from(dt) {
+                            num / u64::from(dt)
+                        } else {
+                            0
+                        }
+                    };
+                    assert_eq!(
+                        rpm, expected,
+                        "r=({r0}->{r1}, dr={dr}) t=({t0}->{t1}, dt={dt}) produced rpm_x10={rpm}"
+                    );
                     assert!(
                         rpm <= MAX_VALID_RPM_X10,
                         "r=({r0}->{r1}) t=({t0}->{t1}) produced rpm_x10={rpm}"
                     );
-                    if dr == 0 || dt == 0 {
-                        assert_eq!(rpm, 0);
-                    }
                 }
             }
         }
@@ -108,10 +130,24 @@ fn prize_slot_never_exceeds_stock_or_cap_exhaustive() {
 #[test]
 fn zone_lookup_and_skin_label_never_go_out_of_range() {
     let skin = SkinPack::default();
-    let empty_skin = SkinPack { zones: Vec::new(), ..SkinPack::default() };
+    let empty_skin = SkinPack {
+        zones: Vec::new(),
+        ..SkinPack::default()
+    };
     let mut engine = RideEngine::default();
     for zones in 0..=8usize {
-        for p in [-5.0f32, -0.1, 0.0, 0.5, 0.9999, 1.0, 2.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        for p in [
+            -5.0f32,
+            -0.1,
+            0.0,
+            0.5,
+            0.9999,
+            1.0,
+            2.5,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ] {
             let z = zone_for_progress(p);
             assert!(z < 5, "zone_for_progress({p})={z}");
             let tint = zone_tint(p);
@@ -128,22 +164,43 @@ fn zone_lookup_and_skin_label_never_go_out_of_range() {
 
 #[test]
 fn core_leaderboard_order_is_total_and_stable_on_ties() {
-    let mut engine = RideEngine::new(1_000, 1, false, PrizeSlot::new(0, false, 0));
-    engine.leaderboard = vec![
-        LeaderboardEntry { player_id: 3, time_ms: 500 },
-        LeaderboardEntry { player_id: 1, time_ms: 500 },
-        LeaderboardEntry { player_id: 2, time_ms: 400 },
-    ];
-    // Sort using the same rule as record_leaderboard and confirm repeated sorts agree.
-    let cmp = |a: &LeaderboardEntry, b: &LeaderboardEntry| {
-        a.time_ms.cmp(&b.time_ms).then_with(|| a.player_id.cmp(&b.player_id))
+    let mut engine = RideEngine::new(10_000, 1, false, PrizeSlot::new(0, false, 0));
+    // Finish three riders through the real engine:
+    // player 1 & player 2 tie on exact elapsed_ms; player 3 finishes faster.
+    let finish_with = |engine: &mut RideEngine, rpm_x10: u64| {
+        assert!(engine.start(true));
+        assert!(engine.begin_ride());
+        while engine.state == RideState::Ride {
+            engine.step_tick(500, rpm_x10);
+        }
+        assert_eq!(engine.state, RideState::Finish);
+        engine.elapsed_ms
     };
-    engine.leaderboard.sort_by(cmp);
-    let first = engine.leaderboard.clone();
-    engine.leaderboard.sort_by(cmp);
-    assert_eq!(engine.leaderboard, first);
+    let t1 = finish_with(&mut engine, 800);
+    let t2 = finish_with(&mut engine, 800);
+    let t3 = finish_with(&mut engine, 1_100);
+    assert_eq!(t1, t2);
+    assert!(t3 < t1);
     assert_eq!(
-        first.iter().map(|e| (e.time_ms, e.player_id)).collect::<Vec<_>>(),
-        vec![(400, 2), (500, 1), (500, 3)]
+        engine
+            .leaderboard
+            .iter()
+            .map(|e| (e.time_ms, e.player_id))
+            .collect::<Vec<_>>(),
+        vec![(t3, 3), (t1, 1), (t2, 2)]
     );
+    assert_eq!(engine.last_finish_rank, Some(1));
+
+    // Also confirm a later player tying an earlier player places after them.
+    let t4 = finish_with(&mut engine, 800);
+    assert_eq!(t4, t1);
+    assert_eq!(
+        engine
+            .leaderboard
+            .iter()
+            .map(|e| (e.time_ms, e.player_id))
+            .collect::<Vec<_>>(),
+        vec![(t3, 3), (t1, 1), (t2, 2), (t4, 4)]
+    );
+    assert_eq!(engine.last_finish_rank, Some(4));
 }

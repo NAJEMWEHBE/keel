@@ -30,6 +30,34 @@ fn export_cleans_up_temp_file_when_rename_over_directory_fails() {
 }
 
 #[test]
+fn export_keeps_existing_readonly_temp_file_when_create_fails() {
+    let db = db_with_event("evt");
+    let out = TempDir::new("export-ro-tmp");
+    let tmp_path = out.path().join("event_evt_rides.csv.tmp");
+    let sentinel = b"someone-elses-data";
+    std::fs::write(&tmp_path, sentinel).unwrap();
+    let mut perms = std::fs::metadata(&tmp_path).unwrap().permissions();
+    perms.set_readonly(true);
+    std::fs::set_permissions(&tmp_path, perms).unwrap();
+
+    let err = db.export_event_reports("evt", out.path());
+    assert!(err.is_err(), "create over read-only temp file must fail");
+    assert!(
+        tmp_path.exists(),
+        "existing read-only temp file must survive"
+    );
+    assert_eq!(std::fs::read(&tmp_path).unwrap(), sentinel);
+
+    // Clear readonly so TempDir drop can delete the scratch file cleanly.
+    #[allow(clippy::permissions_set_readonly_false)]
+    {
+        let mut perms = std::fs::metadata(&tmp_path).unwrap().permissions();
+        perms.set_readonly(false);
+        std::fs::set_permissions(&tmp_path, perms).unwrap();
+    }
+}
+
+#[test]
 fn db_leaderboard_order_is_strictly_total_even_on_identical_time_and_player() {
     let mut db = db_with_event("evt");
     let mut ids = Vec::new();
@@ -66,15 +94,31 @@ fn record_ride_and_event_reject_backward_and_overflow_inputs_atomically() {
 #[test]
 fn prize_award_with_backward_day_key_never_allows_rollover_to_reset_cap() {
     let mut db = db_with_event("evt");
-    db.upsert_prize_tier(&tier("evt", "gold", 10, true, 1)).unwrap();
+    db.upsert_prize_tier(&tier("evt", "gold", 10, true, 1))
+        .unwrap();
     let r1 = completed(&mut db, "evt", 1, 30_000);
     let r2 = completed(&mut db, "evt", 2, 30_000);
     let r3 = completed(&mut db, "evt", 3, 30_000);
 
-    assert!(db.record_day_rollover("evt", "gold", "2026-12-23", T0).unwrap());
-    assert!(db.record_prize_award("evt", "gold", r1, "2026-12-22", T0 + 1).unwrap());
+    assert!(
+        db.record_day_rollover("evt", "gold", "2026-12-23", T0)
+            .unwrap()
+    );
+    assert!(
+        db.record_prize_award("evt", "gold", r1, "2026-12-22", T0 + 1)
+            .unwrap()
+    );
     // Clock still at 2026-12-22: rollover must stay blocked by the 2026-12-23 entry.
-    assert!(!db.record_day_rollover("evt", "gold", "2026-12-22", T0 + 2).unwrap());
-    assert!(!db.record_prize_award("evt", "gold", r2, "2026-12-22", T0 + 3).unwrap());
-    assert!(!db.record_prize_award("evt", "gold", r3, "2026-12-23", T0 + 4).unwrap());
+    assert!(
+        !db.record_day_rollover("evt", "gold", "2026-12-22", T0 + 2)
+            .unwrap()
+    );
+    assert!(
+        !db.record_prize_award("evt", "gold", r2, "2026-12-22", T0 + 3)
+            .unwrap()
+    );
+    assert!(
+        !db.record_prize_award("evt", "gold", r3, "2026-12-23", T0 + 4)
+            .unwrap()
+    );
 }

@@ -6,11 +6,13 @@
 
 use glam::Vec3;
 use keel_core::brain::{
-    valid_init, BOOST_CHARGE_MAX, BOOST_CHARGE_RPM_X10, BOOST_DURATION_MS, MAX_BOOSTS_CAP,
-    MAX_COUNTER, MAX_DT_MS, MAX_PRIZE_COUNT, MAX_TRACK_LENGTH_MM, TICK_ABANDONED, TICK_FINISHED,
-    TICK_REJECTED, TICK_RIDING,
+    BOOST_CHARGE_MAX, BOOST_CHARGE_RPM_X10, BOOST_DURATION_MS, MAX_BOOSTS_CAP, MAX_COUNTER,
+    MAX_DT_MS, MAX_PRIZE_COUNT, MAX_TRACK_LENGTH_MM, TICK_ABANDONED, TICK_FINISHED, TICK_REJECTED,
+    TICK_RIDING, valid_init,
 };
-use keel_core::csc::{CadenceTracker, CscMeasurement, CSC_FLAG_CRANK_REV, CSC_FLAG_WHEEL_REV, MAX_VALID_RPM_X10};
+use keel_core::csc::{
+    CSC_FLAG_CRANK_REV, CSC_FLAG_WHEEL_REV, CadenceTracker, CscMeasurement, MAX_VALID_RPM_X10,
+};
 use keel_core::{MeshData, PrizeSlot, RideEngine, RideState};
 use std::path::PathBuf;
 
@@ -67,14 +69,14 @@ fn csc_rollover_and_250_rpm_cap_property() {
             0 => 0u16,
             1 => 1,
             2 => 2 + rng.range(8) as u16,
-            3 => 10, // paired below for exact/just-over 250 RPM
+            3 => 25, // exact/just-over 250.0 RPM with 6144/6143 ticks
             _ => rng.range(25) as u16,
         };
         let d_time = match case % 8 {
             0 => 0u16,
             3 => {
-                // 10 * 614400 / 2500 = 2457.6 -> 2458 is <= 250.0 RPM, 2457 is > 250.0 RPM
-                if case % 16 == 3 { 2458 } else { 2457 }
+                // 25 * 614400 / 2500 = 6144 exactly (250.0 RPM), 6143 is > 250.0 RPM
+                if case % 16 == 3 { 6144 } else { 6143 }
             }
             _ => rng.range(4_096) as u16,
         };
@@ -122,9 +124,16 @@ fn csc_rollover_and_250_rpm_cap_property() {
     let mut valid_pkt_hits = 0usize;
     for case in 0..1_000u64 {
         let flags = (rng.next_u64() & 0xFF) as u8;
-        let need = 1
-            + if (flags & CSC_FLAG_WHEEL_REV) != 0 { 6 } else { 0 }
-            + if (flags & CSC_FLAG_CRANK_REV) != 0 { 4 } else { 0 };
+        let need =
+            1 + if (flags & CSC_FLAG_WHEEL_REV) != 0 {
+                6
+            } else {
+                0
+            } + if (flags & CSC_FLAG_CRANK_REV) != 0 {
+                4
+            } else {
+                0
+            };
         let len = rng.range(need as u64 + 4) as usize;
         let mut payload = vec![0u8; len];
         if len > 0 {
@@ -143,10 +152,15 @@ fn csc_rollover_and_250_rpm_cap_property() {
         } else {
             valid_pkt_hits += 1;
             let m = parsed.unwrap_or_else(|| {
-                panic!("seed={SEED:#x} case={case} flags={flags:#x} len={len} need={need} should parse")
+                panic!(
+                    "seed={SEED:#x} case={case} flags={flags:#x} len={len} need={need} should parse"
+                )
             });
             assert_eq!(m.flags, flags);
-            assert_eq!(m.cumulative_crank_revs.is_some(), (flags & CSC_FLAG_CRANK_REV) != 0);
+            assert_eq!(
+                m.cumulative_crank_revs.is_some(),
+                (flags & CSC_FLAG_CRANK_REV) != 0
+            );
         }
     }
 
@@ -154,8 +168,11 @@ fn csc_rollover_and_250_rpm_cap_property() {
     assert!(wrap_revs_hits > 100, "wrap_revs_hits={wrap_revs_hits}");
     assert!(wrap_time_hits > 100, "wrap_time_hits={wrap_time_hits}");
     assert!(accepted_hits > 200, "accepted_hits={accepted_hits}");
-    assert!(rejected_over_cap_hits > 200, "rejected_over_cap_hits={rejected_over_cap_hits}");
-    assert!(exact_cap_hits > 0 || accepted_hits > 200);
+    assert!(
+        rejected_over_cap_hits > 200,
+        "rejected_over_cap_hits={rejected_over_cap_hits}"
+    );
+    assert!(exact_cap_hits > 0, "exact_cap_hits={exact_cap_hits}");
     assert!(zero_delta_hits > 100, "zero_delta_hits={zero_delta_hits}");
     assert!(trunc_hits > 100, "trunc_hits={trunc_hits}");
     assert!(valid_pkt_hits > 100, "valid_pkt_hits={valid_pkt_hits}");
@@ -235,24 +252,46 @@ fn brain_state_transitions_boost_and_saturation_property() {
                         before.state,
                         RideState::Attract | RideState::WakeWait | RideState::Finish
                     );
-                    assert_eq!(ok, allowed, "seed={SEED:#x} run={run} step={step} start({awake})");
+                    assert_eq!(
+                        ok, allowed,
+                        "seed={SEED:#x} run={run} step={step} start({awake})"
+                    );
                     let mut expected = before.clone();
                     if allowed {
-                        expected.state = if awake { RideState::Countdown } else { RideState::WakeWait };
+                        expected.state = if awake {
+                            RideState::Countdown
+                        } else {
+                            RideState::WakeWait
+                        };
                     }
-                    assert_eq!(engine, expected, "seed={SEED:#x} run={run} step={step} start must change only state");
+                    assert_eq!(
+                        engine, expected,
+                        "seed={SEED:#x} run={run} step={step} start must change only state"
+                    );
                 }
                 1 => {
                     let ok = engine.begin_ride();
                     if before.state != RideState::Countdown {
                         begin_rejected_hits += 1;
-                        assert!(!ok, "seed={SEED:#x} run={run} step={step} begin_ride allowed in {:?}", before.state);
+                        assert!(
+                            !ok,
+                            "seed={SEED:#x} run={run} step={step} begin_ride allowed in {:?}",
+                            before.state
+                        );
                         assert_eq!(engine, before);
                     } else {
                         assert!(ok);
                         assert_eq!(engine.state, RideState::Ride);
                         assert_eq!(
-                            (engine.distance_mm, engine.elapsed_ms, engine.speed_mms, engine.boosts_used, engine.boost_charge, engine.boost_active_ms, engine.idle_ms),
+                            (
+                                engine.distance_mm,
+                                engine.elapsed_ms,
+                                engine.speed_mms,
+                                engine.boosts_used,
+                                engine.boost_charge,
+                                engine.boost_active_ms,
+                                engine.idle_ms
+                            ),
                             (0, 0, 0, 0, 0, 0, 0)
                         );
                     }
@@ -271,24 +310,38 @@ fn brain_state_transitions_boost_and_saturation_property() {
                     let code = engine.step_tick(dt, rpm);
                     if dt == 0 || dt > MAX_DT_MS || before.state != RideState::Ride {
                         rejected_tick_hits += 1;
-                        assert_eq!(code, TICK_REJECTED, "seed={SEED:#x} run={run} step={step} dt={dt} state={:?}", before.state);
-                        assert_eq!(engine, before, "seed={SEED:#x} run={run} step={step} rejected tick mutated state");
+                        assert_eq!(
+                            code, TICK_REJECTED,
+                            "seed={SEED:#x} run={run} step={step} dt={dt} state={:?}",
+                            before.state
+                        );
+                        assert_eq!(
+                            engine, before,
+                            "seed={SEED:#x} run={run} step={step} rejected tick mutated state"
+                        );
                     } else {
                         assert!(engine.boost_charge <= BOOST_CHARGE_MAX);
                         assert!(engine.boost_active_ms <= before.boost_active_ms);
                         assert!(engine.distance_mm <= engine.track_length_mm);
-                        if before.boost_active_ms == 0 && before.boosts_used >= before.max_boosts && rpm >= BOOST_CHARGE_RPM_X10 && dt >= 10 {
+                        if before.boost_active_ms == 0
+                            && before.boosts_used >= before.max_boosts
+                            && rpm >= BOOST_CHARGE_RPM_X10
+                            && dt >= 10
+                        {
                             charge_past_cap_hits += 1;
                             assert!(
                                 engine.boost_charge >= before.boost_charge,
-                                "seed={SEED:#x} run={run} step={step} charge stopped filling after max_boosts"
+                                "seed={SEED:#x} run={run} step={step} boost charge decreased after max_boosts"
                             );
                         }
                         if code == TICK_FINISHED {
                             finish_hits += 1;
                             assert_eq!(engine.state, RideState::Finish);
                             assert_eq!(engine.distance_mm, engine.track_length_mm);
-                            assert!(engine.best_time_ms >= 1 && engine.best_time_ms <= engine.elapsed_ms);
+                            assert!(
+                                engine.best_time_ms >= 1
+                                    && engine.best_time_ms <= engine.elapsed_ms
+                            );
                         } else if code == TICK_ABANDONED {
                             abandon_hits += 1;
                             assert_eq!(engine.state, RideState::Attract);
@@ -312,20 +365,30 @@ fn brain_state_transitions_boost_and_saturation_property() {
                     {
                         boost_refused_max_hits += 1;
                     }
-                    assert_eq!(ok, can, "seed={SEED:#x} run={run} step={step} try_boost mismatch");
+                    assert_eq!(
+                        ok, can,
+                        "seed={SEED:#x} run={run} step={step} try_boost mismatch"
+                    );
                     if ok {
                         assert_eq!(engine.boost_charge, 0);
                         assert_eq!(engine.boost_active_ms, BOOST_DURATION_MS);
                         assert_eq!(engine.boosts_used, before.boosts_used + 1);
                     } else {
-                        assert_eq!(engine, before, "seed={SEED:#x} run={run} step={step} failed boost mutated state");
+                        assert_eq!(
+                            engine, before,
+                            "seed={SEED:#x} run={run} step={step} failed boost mutated state"
+                        );
                     }
                 }
                 8 => {
                     let ok = engine.try_award_prize();
                     let empty = before.stocked && before.prize.stock == 0;
-                    let capped = before.prize.has_cap && before.prize.won_today >= before.prize.day_limit;
-                    assert_eq!(ok, !(empty || capped || before.prize.won_today >= MAX_COUNTER));
+                    let capped =
+                        before.prize.has_cap && before.prize.won_today >= before.prize.day_limit;
+                    assert_eq!(
+                        ok,
+                        !(empty || capped || before.prize.won_today >= MAX_COUNTER)
+                    );
                     if ok {
                         assert_eq!(engine.prize.won_today, before.prize.won_today + 1);
                         if before.stocked {
@@ -341,12 +404,28 @@ fn brain_state_transitions_boost_and_saturation_property() {
                     engine.reset();
                     assert_eq!(engine.state, RideState::Attract);
                     assert_eq!(
-                        (engine.distance_mm, engine.elapsed_ms, engine.speed_mms, engine.boosts_used, engine.boost_charge, engine.boost_active_ms, engine.idle_ms),
+                        (
+                            engine.distance_mm,
+                            engine.elapsed_ms,
+                            engine.speed_mms,
+                            engine.boosts_used,
+                            engine.boost_charge,
+                            engine.boost_active_ms,
+                            engine.idle_ms
+                        ),
                         (0, 0, 0, 0, 0, 0, 0)
                     );
                     assert_eq!(
-                        (engine.completed_rides, engine.next_player_id, engine.best_time_ms),
-                        (before.completed_rides, before.next_player_id, before.best_time_ms)
+                        (
+                            engine.completed_rides,
+                            engine.next_player_id,
+                            engine.best_time_ms
+                        ),
+                        (
+                            before.completed_rides,
+                            before.next_player_id,
+                            before.best_time_ms
+                        )
                     );
                 }
             }
@@ -365,7 +444,10 @@ fn brain_state_transitions_boost_and_saturation_property() {
         let got = keel_core::brain::sat_add(near, add);
         if near + add >= MAX_COUNTER {
             sat_hits += 1;
-            assert_eq!(got, MAX_COUNTER, "seed={SEED:#x} case={case} sat_add({near},{add})={got}");
+            assert_eq!(
+                got, MAX_COUNTER,
+                "seed={SEED:#x} case={case} sat_add({near},{add})={got}"
+            );
         } else {
             assert_eq!(got, near + add);
         }
@@ -386,14 +468,31 @@ fn brain_state_transitions_boost_and_saturation_property() {
     assert!(!e.try_boost());
     boost_refused_max_hits += 1;
 
+    // Also deterministically verify idle-abandon path so abandon_hits is checked.
+    let mut idle_e = RideEngine::new(1_200_000, 1, false, PrizeSlot::new(0, false, 0));
+    idle_e.start(true);
+    idle_e.begin_ride();
+    for _ in 0..20 {
+        let c = idle_e.step_tick(500, 0);
+        if c == TICK_ABANDONED {
+            abandon_hits += 1;
+            break;
+        }
+    }
+    assert_eq!(idle_e.state, RideState::Attract);
+    assert_eq!(idle_e.completed_rides, 0);
+
     assert!(invalid_init_hits > 100);
     assert!(begin_rejected_hits > 50);
     assert!(rejected_tick_hits > 100);
     assert!(finish_hits > 15, "finish_hits={finish_hits}");
-    assert!(charge_past_cap_hits > 0, "charge_past_cap_hits={charge_past_cap_hits}");
+    assert!(abandon_hits > 0, "abandon_hits={abandon_hits}");
+    assert!(
+        charge_past_cap_hits > 0,
+        "charge_past_cap_hits={charge_past_cap_hits}"
+    );
     assert!(boost_refused_max_hits > 0);
     assert!(sat_hits > 50);
-    let _ = abandon_hits;
 }
 
 fn write_custom_gltf(
@@ -506,7 +605,10 @@ fn gltf_index_validation_and_winding_property() {
         );
         let t = m.vertices[0].tangent;
         let tv = Vec3::new(t[0], t[1], t[2]);
-        assert!(tv.dot(vert_n).abs() < 1e-3, "seed={SEED:#x} case={case} tangent not orthogonal");
+        assert!(
+            tv.dot(vert_n).abs() < 1e-3,
+            "seed={SEED:#x} case={case} tangent not orthogonal"
+        );
         let uv_sign = if mirror_uv { -1.0 } else { 1.0 };
         let expected_w = if det_neg { -uv_sign } else { uv_sign };
         if mirror_uv {
@@ -531,9 +633,16 @@ fn turbo_plume_bounds_property() {
     let mut rng = Rng::new(SEED ^ 0x04);
     let mut verts_checked = 0usize;
     for case in 0..100u64 {
-        let glow = [rng.f32_in(0.0, 1.0), rng.f32_in(0.0, 1.0), rng.f32_in(0.0, 1.0)];
+        let glow = [
+            rng.f32_in(0.0, 1.0),
+            rng.f32_in(0.0, 1.0),
+            rng.f32_in(0.0, 1.0),
+        ];
         let m = MeshData::build_turbo_plume(glow);
-        assert!(!m.indices.is_empty(), "seed={SEED:#x} case={case} empty plume");
+        assert!(
+            !m.indices.is_empty(),
+            "seed={SEED:#x} case={case} empty plume"
+        );
         for v in &m.vertices {
             verts_checked += 1;
             let z = v.position[2];
@@ -548,7 +657,10 @@ fn turbo_plume_bounds_property() {
                 (0.18..=0.32).contains(&r),
                 "seed={SEED:#x} case={case} ring radius r={r} out of duct bounds"
             );
-            assert!(v.emissive < 1.0, "seed={SEED:#x} case={case} solid emissive cone");
+            assert!(
+                v.emissive < 1.0,
+                "seed={SEED:#x} case={case} solid emissive cone"
+            );
         }
     }
     assert!(verts_checked > 10_000);
