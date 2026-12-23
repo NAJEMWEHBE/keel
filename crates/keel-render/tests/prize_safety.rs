@@ -193,13 +193,13 @@ fn skin_stock_dropped_to_zero_on_restart_never_awards_db_leftover_and_warns_staf
     assert!(
         s2.storage_warnings
             .iter()
-            .any(|w| w.contains("gold") && w.contains('0')),
-        "staff warnings must mention tier with stock 0: {:?}",
+            .any(|w| w == "PRIZE TIER 1 HAS NO STOCK"),
+        "staff warnings must use tier number instead of skin id: {:?}",
         s2.storage_warnings
     );
     assert!(
-        s2.staff_status.contains("gold"),
-        "staff_status must surface tier warning: {:?}",
+        !s2.staff_status.contains("gold"),
+        "staff_status must never echo skin tier id: {:?}",
         s2.staff_status
     );
 }
@@ -344,7 +344,10 @@ fn staff_menu_overlay_shows_stock_zero_warning_after_opening() {
     let mut clock = 0u64;
 
     let skin_v1 = SkinPack {
-        prize_tiers: vec![tier("gold", 60_000, 3, false, 0)],
+        prize_tiers: vec![
+            tier("silver", 60_000, 3, false, 0),
+            tier("SECRET_TIER_ID", 60_000, 3, false, 0),
+        ],
         ..SkinPack::default()
     };
     let mut s1 = KeelSession::with_storage(skin_v1, None, &dir.0).unwrap();
@@ -352,7 +355,10 @@ fn staff_menu_overlay_shows_stock_zero_warning_after_opening() {
     drop(s1);
 
     let skin_v2 = SkinPack {
-        prize_tiers: vec![tier("gold", 60_000, 0, false, 0)],
+        prize_tiers: vec![
+            tier("silver", 60_000, 3, false, 0),
+            tier("SECRET_TIER_ID", 60_000, 0, false, 0),
+        ],
         ..SkinPack::default()
     };
     let mut s2 = KeelSession::with_storage(skin_v2, None, &dir.0).unwrap();
@@ -360,8 +366,12 @@ fn staff_menu_overlay_shows_stock_zero_warning_after_opening() {
     s2.on_button(keel_render::renderer::BUTTON_STAFF_MENU, true);
     let overlay = s2.overlay_commands(2160, 3840);
     assert!(
-        overlay.contains("gold") && overlay.contains("stock 0"),
-        "opened staff menu overlay must show stock-0 warning for gold: {overlay}"
+        overlay.contains("PRIZE TIER 2 HAS NO STOCK"),
+        "opened staff menu overlay must show tier-number stock-0 warning: {overlay}"
+    );
+    assert!(
+        !overlay.contains("SECRET_TIER_ID"),
+        "opened staff menu overlay must never draw the skin tier id: {overlay}"
     );
 }
 
@@ -379,7 +389,7 @@ fn staff_menu_overlay_shows_all_boot_warnings_not_only_last() {
     session.on_button(keel_render::renderer::BUTTON_STAFF_MENU, true);
     let overlay = session.overlay_commands(2160, 3840);
     assert!(
-        overlay.contains("gold") && overlay.contains("(+1 MORE)"),
+        overlay.contains("PRIZE TIER 1 HAS NO STOCK") && overlay.contains("(+1 MORE)"),
         "staff menu overlay must show first warning plus (+1 MORE), got: {overlay}"
     );
 }
@@ -566,6 +576,82 @@ fn clamp_staff_line_and_warnings_handle_multibyte_arabic_and_emoji_by_chars() {
     assert!(
         line.starts_with("ride not saved:") && line.ends_with("(+1 MORE)"),
         "ride not saved must come first: {line:?}"
+    );
+    for urgent in [
+        "abandoned ride not saved: disk full",
+        "storage disabled: db locked",
+    ] {
+        let ws = vec![
+            "SKIN REFUSED: duplicate prize tier id".to_string(),
+            urgent.to_string(),
+        ];
+        let got = keel_render::renderer::format_staff_warnings(&ws);
+        assert!(
+            got.starts_with(urgent) && got.ends_with("(+1 MORE)"),
+            "{urgent:?} must come before refused skin: {got:?}"
+        );
+    }
+}
+
+#[test]
+fn ride_not_saved_warning_clears_after_later_successful_save() {
+    let dir = TempDir::new("clear-ride-not-saved");
+    let mut clock = 0u64;
+    let mut session = KeelSession::with_storage(SkinPack::default(), None, &dir.0).unwrap();
+    session
+        .storage_warnings
+        .push("ride not saved: temporary io error".into());
+    session
+        .storage_warnings
+        .push("abandoned ride not saved: temporary io error".into());
+    session.on_button(keel_render::renderer::BUTTON_STAFF_MENU, true);
+    assert!(session.staff_status.contains("ride not saved"));
+    session.on_button(keel_render::renderer::BUTTON_STAFF_MENU, true);
+
+    finish_ride(&mut session, &mut clock, 20_000, 1_100);
+    assert!(
+        !session
+            .storage_warnings
+            .iter()
+            .any(|w| w.starts_with("ride not saved") || w.starts_with("abandoned ride not saved")),
+        "save warnings must clear after successful save: {:?}",
+        session.storage_warnings
+    );
+    session.on_button(keel_render::renderer::BUTTON_STAFF_MENU, true);
+    assert!(
+        !session.staff_status.contains("not saved"),
+        "menu must stop showing stale save error: {:?}",
+        session.staff_status
+    );
+}
+
+#[test]
+fn default_staff_status_shows_ride_not_saved_before_refusal_and_caps_restock_line() {
+    let cap = keel_render::renderer::STAFF_STATUS_MAX_CHARS;
+    let mut session = KeelSession::new(SkinPack::default());
+    session.disable_prizes("SKIN REFUSED: duplicate prize tier id".into());
+    session
+        .storage_warnings
+        .push("ride not saved: disk full".into());
+    session.on_button(keel_render::renderer::BUTTON_STAFF_MENU, true);
+    assert!(
+        session.staff_status.starts_with("ride not saved:")
+            && session.staff_status.ends_with("(+1 MORE)"),
+        "ride not saved must beat refused-skin status in open menu: {:?}",
+        session.staff_status
+    );
+
+    // Restock error line must stay within STAFF_STATUS_MAX_CHARS (even with long reason).
+    let long_reason = format!("storage disabled: {}", "E".repeat(200));
+    let mut s2 = KeelSession::new(SkinPack::default());
+    s2.disable_prizes(long_reason);
+    s2.on_button(keel_render::renderer::BUTTON_STAFF_MENU, true);
+    s2.on_button(keel_render::renderer::BUTTON_LEFT, true);
+    assert!(
+        s2.staff_status.chars().count() <= cap,
+        "restock staff_status exceeded {cap} chars: {} ({:?})",
+        s2.staff_status.chars().count(),
+        s2.staff_status
     );
 }
 

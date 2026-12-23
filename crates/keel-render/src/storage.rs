@@ -155,19 +155,16 @@ impl SessionStorage {
     /// Upserts the skin's prize tiers into the active event and opens
     /// today's prize day for each of them.
     pub fn sync_tiers(&mut self, skin: &SkinPack, now_ms: u64, warnings: &mut Vec<String>) {
-        for cfg in &skin.prize_tiers {
+        for (idx, cfg) in skin.prize_tiers.iter().enumerate() {
+            let num = idx + 1;
             if cfg.max_time_ms == 0 {
-                push_warning_once(
-                    warnings,
-                    format!("prize tier {:?} has max_time_ms 0; skipped", cfg.id),
-                );
+                eprintln!("prize tier {:?} (#{num}) has max_time_ms 0; skipped", cfg.id);
+                push_warning_once(warnings, format!("PRIZE TIER {num} HAS ZERO TIME"));
                 continue;
             }
             if cfg.stock == 0 {
-                push_warning_once(
-                    warnings,
-                    format!("prize tier {:?} has stock 0; awards disabled", cfg.id),
-                );
+                eprintln!("prize tier {:?} (#{num}) has stock 0; awards disabled", cfg.id);
+                push_warning_once(warnings, format!("PRIZE TIER {num} HAS NO STOCK"));
                 continue;
             }
             let tier = PrizeTier {

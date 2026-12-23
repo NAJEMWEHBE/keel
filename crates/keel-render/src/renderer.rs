@@ -155,8 +155,15 @@ pub fn clamp_staff_line(line: &str) -> String {
     format!("{}...", line.chars().take(keep).collect::<String>())
 }
 
-/// Formats staff warnings into one bounded line: empty when none, putting any
-/// `"ride not saved"` warning first so persistence loss is never hidden, and
+fn is_urgent_warning(w: &str) -> bool {
+    w.starts_with("ride not saved")
+        || w.starts_with("abandoned ride not saved")
+        || w.starts_with("storage disabled")
+}
+
+/// Formats staff warnings into one bounded line: empty when none, putting
+/// urgent warnings (`"ride not saved"`, `"abandoned ride not saved"`,
+/// `"storage disabled"`) first before a refused skin or other warnings, and
 /// appending `(+N MORE)` when several warnings exist.
 pub fn format_staff_warnings(warnings: &[String]) -> String {
     if warnings.is_empty() {
@@ -164,7 +171,7 @@ pub fn format_staff_warnings(warnings: &[String]) -> String {
     }
     let first_idx = warnings
         .iter()
-        .position(|w| w.starts_with("ride not saved"))
+        .position(|w| is_urgent_warning(w))
         .unwrap_or(0);
     let first = &warnings[first_idx];
     let more = warnings.len() - 1;
@@ -343,7 +350,7 @@ impl KeelSession {
     }
 
     fn default_staff_status(&self) -> String {
-        if self.storage_warnings.iter().any(|w| w.starts_with("ride not saved")) {
+        if self.storage_warnings.iter().any(|w| is_urgent_warning(w)) {
             return format_staff_warnings(&self.storage_warnings);
         }
         if let Some(reason) = &self.prizes_disabled_reason {
@@ -605,6 +612,7 @@ impl KeelSession {
                 format!("leaderboard reload failed: {e}"),
             ),
         }
+        self.clear_save_warnings();
     }
 
     fn on_ride_abandoned(&mut self, player_id: u64) {
@@ -621,12 +629,24 @@ impl KeelSession {
             keel_db::RideOutcome::Abandoned,
             now,
         ) {
-            Ok(id) => self.last_ride_id = Some(id),
-            Err(e) => crate::storage::push_warning_once(
-                &mut self.storage_warnings,
-                format!("abandoned ride not saved: {e}"),
-            ),
+            Ok(id) => {
+                self.last_ride_id = Some(id);
+                self.clear_save_warnings();
+            }
+            Err(e) => {
+                crate::storage::push_warning_once(
+                    &mut self.storage_warnings,
+                    format!("abandoned ride not saved: {e}"),
+                );
+                self.staff_status = self.default_staff_status();
+            }
         }
+    }
+
+    fn clear_save_warnings(&mut self) {
+        self.storage_warnings
+            .retain(|w| !w.starts_with("ride not saved") && !w.starts_with("abandoned ride not saved"));
+        self.staff_status = self.default_staff_status();
     }
 
     /// Staff: writes the active event's rides CSV and summary JSON into
