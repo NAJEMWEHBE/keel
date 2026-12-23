@@ -239,13 +239,18 @@ impl AndroidAppHandle {
 }
 
 /// Parses a skin JSON string, falling back to the default skin on error so
-/// the screen never goes blank while preserving the refusal reason.
+/// the screen never goes blank. Returns only a safe field-and-rule refusal
+/// reason for staff (never skin values), while callers log the full error.
 pub fn parse_skin_with_warning(skin_json: Option<&str>) -> (SkinPack, Option<String>) {
     match skin_json {
         None => (SkinPack::default(), None),
         Some(raw) => match SkinPack::from_json_str(raw) {
             Ok(skin) => (skin, None),
-            Err(e) => (SkinPack::default(), Some(format!("SKIN REFUSED: {e}"))),
+            Err(e) => {
+                eprintln!("SKIN REFUSED: {e}");
+                let reason = keel_core::skin::skin_refusal_reason(raw, &e);
+                (SkinPack::default(), Some(format!("SKIN REFUSED: {reason}")))
+            }
         },
     }
 }

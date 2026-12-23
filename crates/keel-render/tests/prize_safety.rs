@@ -490,7 +490,7 @@ fn format_staff_warnings_bounds_length_and_counts_property() {
 }
 
 #[test]
-fn lone_zero_time_tier_with_stock_is_not_nothing_to_restock() {
+fn lone_zero_time_tier_says_nothing_to_restock() {
     let dir = TempDir::new("zero-time-restock");
     let skin = SkinPack {
         prize_tiers: vec![tier("impossible", 0, 5, false, 0)],
@@ -499,9 +499,9 @@ fn lone_zero_time_tier_with_stock_is_not_nothing_to_restock() {
     let mut session = KeelSession::with_storage(skin, None, &dir.0).unwrap();
     session.on_button(keel_render::renderer::BUTTON_STAFF_MENU, true);
     session.on_button(keel_render::renderer::BUTTON_LEFT, true);
-    assert_ne!(
+    assert_eq!(
         session.staff_status, "NOTHING TO RESTOCK",
-        "tier with stock 5 must not report NOTHING TO RESTOCK"
+        "lone zero-time tier cannot be refilled so must report NOTHING TO RESTOCK"
     );
 }
 
@@ -531,6 +531,41 @@ fn one_empty_tier_does_not_block_restock_of_other_tiers() {
         session.last_prize_tier.as_deref(),
         Some("bronze"),
         "restock must refill bronze even though gold has stock 0"
+    );
+}
+
+#[test]
+fn clamp_staff_line_and_warnings_handle_multibyte_arabic_and_emoji_by_chars() {
+    let cap = keel_render::renderer::STAFF_STATUS_MAX_CHARS;
+    let long_ar = "تحذير-".repeat(40);
+    let long_emoji = "🚨".repeat(120);
+    for input in [long_ar.as_str(), long_emoji.as_str()] {
+        let clamped = keel_render::renderer::clamp_staff_line(input);
+        assert!(
+            clamped.chars().count() <= cap,
+            "clamped exceeded cap: {}",
+            clamped.chars().count()
+        );
+        assert!(!clamped.is_empty());
+        let warnings = vec![input.to_string(), "second".to_string()];
+        let line = keel_render::renderer::format_staff_warnings(&warnings);
+        assert!(
+            line.chars().count() <= cap,
+            "formatted exceeded cap: {}",
+            line.chars().count()
+        );
+        assert!(line.ends_with("(+1 MORE)"));
+    }
+
+    // "ride not saved" must always come first, even after a refused skin warning.
+    let warnings = vec![
+        "SKIN REFUSED: duplicate prize tier id".to_string(),
+        "ride not saved: disk full".to_string(),
+    ];
+    let line = keel_render::renderer::format_staff_warnings(&warnings);
+    assert!(
+        line.starts_with("ride not saved:") && line.ends_with("(+1 MORE)"),
+        "ride not saved must come first: {line:?}"
     );
 }
 

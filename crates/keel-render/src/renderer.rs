@@ -145,13 +145,28 @@ const STAFF_NOTHING_TO_RESTOCK: &str = "NOTHING TO RESTOCK";
 
 pub const STAFF_STATUS_MAX_CHARS: usize = 96;
 
-/// Formats staff warnings into one bounded line: empty when none, the first
-/// warning when one, or `<first> (+N MORE)` when several, capped at
-/// [`STAFF_STATUS_MAX_CHARS`] characters while preserving the suffix.
+/// Clamps any single staff status line to [`STAFF_STATUS_MAX_CHARS`] characters
+/// (never bytes, so multi-byte UTF-8 and emoji never split or panic).
+pub fn clamp_staff_line(line: &str) -> String {
+    if line.chars().count() <= STAFF_STATUS_MAX_CHARS {
+        return line.to_string();
+    }
+    let keep = STAFF_STATUS_MAX_CHARS.saturating_sub(3);
+    format!("{}...", line.chars().take(keep).collect::<String>())
+}
+
+/// Formats staff warnings into one bounded line: empty when none, putting any
+/// `"ride not saved"` warning first so persistence loss is never hidden, and
+/// appending `(+N MORE)` when several warnings exist.
 pub fn format_staff_warnings(warnings: &[String]) -> String {
-    let Some(first) = warnings.first() else {
+    if warnings.is_empty() {
         return String::new();
-    };
+    }
+    let first_idx = warnings
+        .iter()
+        .position(|w| w.starts_with("ride not saved"))
+        .unwrap_or(0);
+    let first = &warnings[first_idx];
     let more = warnings.len() - 1;
     let suffix = if more > 0 {
         format!(" (+{more} MORE)")
@@ -278,10 +293,14 @@ impl KeelSession {
     /// Disables prize awards when lasting storage is unavailable, records the
     /// reason in `storage_warnings`, and displays it in `staff_status`.
     pub fn disable_prizes(&mut self, reason: String) {
+        let clean = clamp_staff_line(&reason);
         self.storage_warnings.retain(|w| w != NO_DATA_DIR_REASON);
-        crate::storage::push_warning_once(&mut self.storage_warnings, reason.clone());
-        self.staff_status = reason.clone();
-        self.prizes_disabled_reason = Some(reason);
+        crate::storage::push_warning_once(&mut self.storage_warnings, clean.clone());
+        self.staff_status = self.default_staff_status();
+        if self.staff_status.is_empty() {
+            self.staff_status = clean.clone();
+        }
+        self.prizes_disabled_reason = Some(clean);
         self.in_memory_prizes.clear();
         self.engine.stocked = true;
         self.engine.prize = keel_core::PrizeSlot::new(0, true, 0);
@@ -324,14 +343,20 @@ impl KeelSession {
     }
 
     fn default_staff_status(&self) -> String {
+        if self.storage_warnings.iter().any(|w| w.starts_with("ride not saved")) {
+            return format_staff_warnings(&self.storage_warnings);
+        }
         if let Some(reason) = &self.prizes_disabled_reason {
-            return reason.clone();
+            return clamp_staff_line(reason);
         }
         format_staff_warnings(&self.storage_warnings)
     }
 
     fn has_restockable_prizes(&self) -> bool {
-        self.skin.prize_tiers.iter().any(|t| t.stock > 0)
+        self.skin
+            .prize_tiers_best_first()
+            .into_iter()
+            .any(|t| t.stock > 0)
     }
 
     pub fn has_storage(&self) -> bool {
@@ -378,17 +403,19 @@ impl KeelSession {
                 BUTTON_STAFF_MENU => self.staff_menu_open = false,
                 BUTTON_LANG_TOGGLE => self.language = self.language.toggle(),
                 BUTTON_OK_BOOST => {
-                    self.staff_status = match self.export_staff_reports() {
+                    let msg = match self.export_staff_reports() {
                         Ok(paths) => format!("EXPORTED {}", file_name(&paths.summary_json)),
                         Err(e) => format!("EXPORT FAILED: {e}"),
                     };
+                    self.staff_status = clamp_staff_line(&msg);
                 }
                 BUTTON_LEFT => {
-                    self.staff_status = match self.staff_restock_prizes() {
+                    let msg = match self.staff_restock_prizes() {
                         Ok(()) if self.has_restockable_prizes() => STAFF_PRIZES_RESTOCKED.into(),
                         Ok(()) => STAFF_NOTHING_TO_RESTOCK.into(),
                         Err(e) => format!("RESTOCK FAILED: {e}"),
                     };
+                    self.staff_status = clamp_staff_line(&msg);
                 }
                 BUTTON_RIGHT => {
                     let name = format!(
@@ -396,10 +423,11 @@ impl KeelSession {
                         self.skin.title_en,
                         utc_day_key((self.wall_clock_ms)())
                     );
-                    self.staff_status = match self.staff_new_event(&name) {
+                    let msg = match self.staff_new_event(&name) {
                         Ok(()) => "NEW EVENT STARTED".into(),
                         Err(e) => format!("NEW EVENT FAILED: {e}"),
                     };
+                    self.staff_status = clamp_staff_line(&msg);
                 }
                 _ => {}
             }
@@ -548,6 +576,7 @@ impl KeelSession {
                     &mut self.storage_warnings,
                     format!("ride not saved: {e}"),
                 );
+                self.staff_status = self.default_staff_status();
                 return;
             }
         };
@@ -1573,7 +1602,7 @@ fn build_hud_snapshot(session: &KeelSession, width: u32, height: u32) -> HudSnap
         staff_open: session.staff_menu_open,
         rides_count: session.engine.completed_rides,
         prize_left: session.engine.prize.left_for_slot(session.engine.stocked),
-        staff_status: session.staff_status.clone(),
+        staff_status: clamp_staff_line(&session.staff_status),
     }
 }
 

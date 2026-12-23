@@ -115,7 +115,115 @@ impl SkinPack {
         }
         Ok(pack)
     }
+}
 
+/// Returns a safe, value-free refusal reason naming only the field and rule
+/// that failed — never echoing any value, path, or raw text from the skin JSON.
+pub fn skin_refusal_reason(raw: &str, err: &serde_json::Error) -> String {
+    let msg = err.to_string();
+    if msg.starts_with("duplicate prize tier id") {
+        return "duplicate prize tier id".into();
+    }
+    if msg.starts_with("prize tier id must not be empty") {
+        return "empty prize tier id".into();
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return "invalid JSON".into();
+    };
+    let Some(obj) = val.as_object() else {
+        return "skin is not an object".into();
+    };
+    for field in [
+        "id",
+        "brand_en",
+        "brand_ar",
+        "title_en",
+        "title_ar",
+        "subtitle_en",
+        "subtitle_ar",
+    ] {
+        match obj.get(field) {
+            None => return format!("missing field {field}"),
+            Some(v) if !v.is_string() => return format!("{field} is not text"),
+            _ => {}
+        }
+    }
+    match obj.get("default_language") {
+        None => return "missing field default_language".into(),
+        Some(serde_json::Value::String(s)) if s == "en" || s == "ar" => {}
+        Some(_) => return "default_language is invalid".into(),
+    }
+    for field in [
+        "hull_color",
+        "accent_color",
+        "glow_color",
+        "surface_water_color",
+        "abyss_water_color",
+    ] {
+        match obj.get(field) {
+            None => return format!("missing field {field}"),
+            Some(serde_json::Value::Array(arr))
+                if arr.len() == 3 && arr.iter().all(|v| v.is_number()) => {}
+            Some(_) => return format!("{field} is not 3 numbers"),
+        }
+    }
+    if let Some(logo) = obj.get("logo_path")
+        && !logo.is_null()
+        && !logo.is_string()
+    {
+        return "logo_path is not text".into();
+    }
+    match obj.get("zones") {
+        None => return "missing field zones".into(),
+        Some(serde_json::Value::Array(zones)) => {
+            for zone in zones {
+                let Some(zo) = zone.as_object() else {
+                    return "zones entry is not an object".into();
+                };
+                for field in ["en", "ar"] {
+                    match zo.get(field) {
+                        None => return format!("missing field {field}"),
+                        Some(v) if !v.is_string() => return format!("{field} is not text"),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        Some(_) => return "zones is not a list".into(),
+    }
+    if let Some(tiers_val) = obj.get("prize_tiers") {
+        let Some(tiers) = tiers_val.as_array() else {
+            return "prize_tiers is not a list".into();
+        };
+        for tier in tiers {
+            let Some(to) = tier.as_object() else {
+                return "prize_tiers entry is not an object".into();
+            };
+            for field in ["id", "label_en", "label_ar"] {
+                match to.get(field) {
+                    None => return format!("missing field {field}"),
+                    Some(v) if !v.is_string() => return format!("{field} is not text"),
+                    _ => {}
+                }
+            }
+            for field in ["max_time_ms", "stock", "day_limit"] {
+                match to.get(field) {
+                    None => return format!("missing field {field}"),
+                    Some(v) if !v.is_u64() => return format!("{field} is not a number"),
+                    _ => {}
+                }
+            }
+            match to.get("has_cap") {
+                None => return "missing field has_cap".into(),
+                Some(v) if !v.is_boolean() => return "has_cap is not a boolean".into(),
+                _ => {}
+            }
+        }
+    }
+    "invalid skin format".into()
+}
+
+impl SkinPack {
     pub fn zone_label(&self, index: usize, lang: Language) -> &str {
         if self.zones.is_empty() {
             return "";
