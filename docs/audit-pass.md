@@ -43,3 +43,28 @@ All 8 new seeded property tests live in standalone integration test files (`crat
 8. **PR #2 `renderer.rs`**: `prize_max_time_limit_property` (`max_time_ms` boundary check on finish) — planted bug dropping `elapsed_ms <= tier.max_time_ms` caught (`elapsed=1616 > max=1154 must NOT award`).
 
 Not covered by standalone Rust property tests: Java-only `ModelAssetExtractor` list-failure/per-file isolation (PR #6), JNI handle mutex contention (PR #2), and private `renderer.rs` `visible()`/`section_indices()` frustum culling (PR #9, avoided editing `renderer.rs` near open PR #10/#11).
+
+## Hidden rules & limits checked
+
+Checked via `crates/keel-core/tests/hidden_rules.rs` and `crates/keel-db/tests/hidden_rules.rs`:
+
+- **Counter rollover (`csc.rs`)**: exhaustive over start revs `65528..=65535, 0..=4`, start times `65520..=65535, 0..=4`, deltas `0,1,2,5,10` / `0,1,1024,2457,2458,4096`. Pass.
+- **Prize stock and cap (`brain.rs`, `keel-db/src/prize.rs`)**: exhaustive over stock `0..=6`, day limit `0..=5`, stocked/cap combinations; backward `day_key` awards never reopen caps via rollover. Pass.
+- **Crash between writes (`keel-db`)**: `record_ride` + outbox and `start_new_event` rollback on invalid/duplicate input. Plain fault fixed: `write_atomic` in `crates/keel-db/src/export.rs` now deletes `*.tmp` when `write_all`/`sync_all`/`rename` fails (tested by renaming over a directory).
+- **Leaderboard total order (`brain.rs`, `keel-db/src/lib.rs`)**: `brain.rs` uses `(time_ms, player_id)` + stable sort; `keel-db` uses `(duration_ms, player_id, ride_id)`. Pass.
+- **Zone/event bounds (`brain.rs`, `world.rs`, `skin.rs`)**: `zone_index(0..=8)`, `zone_for_progress`, and empty-zone `zone_label` all stay in range. Pass.
+- **NaN / zero sizes (`brain.rs`, `spline.rs`)**:
+  - Plain fault fixed: `RideEngine::progress_fraction` returned `NaN` when `track_length_mm == 0` (direct field mutation or deserialization); now returns `0.0`.
+  - Plain fault fixed: `SplineTrack::sample_position` returned `NaN` when `t` was `NaN`; now clamps non-finite inputs to `0.0` (matching `world.rs::zone_tint`).
+
+### Reported without changing behavior
+
+- **Prizes / odds / difficulty (left unchanged)**:
+  - `KeelSession` in-memory mode only tracks `skin.prize_tiers.first()`.
+  - `SessionStorage::award` tries qualifying tiers in skin array order (first qualifying wins, not necessarily rarest/`min(max_time_ms)`).
+  - `charge_gain` truncates `dt_ms / 10` per tick (protocol rule), so sub-10 ms frames gain 0 charge.
+- **Clock & edge assumptions (left unchanged)**:
+  - `CadenceTracker::expire_if_stale` uses `now_ms.saturating_sub(last)`, so a backward clock prevents expiry until the clock catches up (matches `CscPacketParser.java`).
+  - `utc_day_key` produces 5+ digit years past `9999-12-31`, which `require_day_key` (`YYYY-MM-DD`) rejects.
+  - `KeelDb::event_stats` returns `max_player.saturating_add(1)` (`10^15 + 1` at ceiling), clamped back to `10^15` by `storage.rs`.
+  - `SplineTrack::straight_corridor(length, segments)` accepts zero or non-finite lengths without validation (degenerate track).
