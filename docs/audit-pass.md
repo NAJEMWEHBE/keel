@@ -102,3 +102,25 @@ Slowest individual tests (includes ~0.13–0.25 s `cargo test --exact` startup o
 | `keel-render::prize_max_time_limit_property` | 0.330 s | 0.330 s | 80 generated rides |
 
 No rendering behavior or shader code was changed.
+
+## After score
+
+| Metric | Before | After | Delta |
+| --- | ---: | ---: | ---: |
+| Rust product lines | 6,973 | 6,952 | −21 |
+| Rust test lines | 2,688 | 3,811 | +1,123 |
+| Rust tests passing | 86 | 104 | +18 |
+| `cargo test --workspace -j 12` (warm) | 3.22 s | 4.19 s | +0.97 s |
+| `cargo clippy --workspace --all-targets -j 12 -- -D warnings` | 13.09 s | 1.51 s | warm cache |
+
+Per-crate Rust lines after:
+
+- `keel-core`: 2,020 prod / 1,638 test
+- `keel-db`: 1,517 prod / 1,515 test
+- `keel-render`: 2,901 prod / 613 test
+- `keel-android`: 441 prod / 45 test
+- `demo-rider`: 73 prod / 0 test
+
+## Open PR overlap check
+
+Only `crates/keel-core/src/mesh.rs` is shared with open PR #11 (PR #10 shares no modified files). Our edit removes `push_octahedron` at lines 170–186; PR #11 edits lines 1–4, 202–211, and 575–581. Zero line overlaps.
