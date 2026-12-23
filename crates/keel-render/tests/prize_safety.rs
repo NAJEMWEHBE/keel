@@ -734,3 +734,174 @@ fn prize_safety_property_random_order_stock_caps_and_restarts() {
         }
     }
 }
+
+#[test]
+fn restock_skips_journal_row_for_zero_stock_tier() {
+    let dir = TempDir::new("restock-skip-zero-journal");
+    let skin_v1 = SkinPack {
+        prize_tiers: vec![
+            tier("silver", 60_000, 3, false, 0),
+            tier("EMPTY_TIER", 60_000, 3, false, 0),
+        ],
+        ..SkinPack::default()
+    };
+    let s1 = KeelSession::with_storage(skin_v1, None, &dir.0).unwrap();
+    let event_id = s1.event_id().unwrap().to_string();
+    drop(s1);
+
+    // Restart with EMPTY_TIER dropped to stock 0 while it still exists in prize_tiers.
+    let skin_v2 = SkinPack {
+        prize_tiers: vec![
+            tier("silver", 60_000, 3, false, 0),
+            tier("EMPTY_TIER", 60_000, 0, false, 0),
+        ],
+        ..SkinPack::default()
+    };
+    let mut s2 = KeelSession::with_storage(skin_v2, None, &dir.0).unwrap();
+    s2.staff_restock_prizes().unwrap();
+    drop(s2);
+
+    let db = keel_db::KeelDb::open(&dir.0.join("keel.db")).unwrap();
+    let empty_restocks = db
+        .prize_journal(&event_id, "EMPTY_TIER")
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.action == keel_db::JournalAction::Restock)
+        .count();
+    let silver_restocks = db
+        .prize_journal(&event_id, "silver")
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.action == keel_db::JournalAction::Restock)
+        .count();
+    assert_eq!(
+        empty_restocks, 0,
+        "restock must not write a journal row for a tier with configured stock 0"
+    );
+    assert_eq!(silver_restocks, 1, "active tier must still be restocked");
+}
+
+#[test]
+fn storage_errors_never_leak_ids_paths_or_raw_errors_to_staff() {
+    let dir = TempDir::new("sanitize-storage-errors");
+    let secret_id = "SECRET_UPSERT_TIER";
+    let dir_str = dir.0.to_string_lossy().into_owned();
+
+    // 1. Seed a tier with start_stock 5, then reopen with start_stock 2 so upsert fails.
+    let skin_v1 = SkinPack {
+        prize_tiers: vec![tier(secret_id, 60_000, 5, false, 0)],
+        ..SkinPack::default()
+    };
+    let s1 = KeelSession::with_storage(skin_v1, None, &dir.0).unwrap();
+    drop(s1);
+
+    // 2. Also use a clock past year 9999 so day rollover rejects the 5-digit year.
+    fn far_future_ms() -> u64 {
+        253_402_300_800_000
+    }
+    let skin_v2 = SkinPack {
+        prize_tiers: vec![tier(secret_id, 60_000, 2, false, 0)],
+        ..SkinPack::default()
+    };
+    let mut s2 = KeelSession::with_storage_clock(skin_v2, None, &dir.0, far_future_ms).unwrap();
+    assert!(
+        s2.storage_warnings
+            .iter()
+            .any(|w| w == "PRIZE TIER 1 KEPT AS STORED"),
+        "expected plain upsert warning, got: {:?}",
+        s2.storage_warnings
+    );
+    assert!(
+        s2.storage_warnings
+            .iter()
+            .any(|w| w == "PRIZE TIER 1: NEW DAY NOT OPENED"),
+        "expected plain day-rollover warning, got: {:?}",
+        s2.storage_warnings
+    );
+    for w in &s2.storage_warnings {
+        assert!(!w.contains(secret_id), "tier id leaked in warning: {w:?}");
+        assert!(
+            !w.contains("start_stock") && !w.contains("day key") && !w.contains(&dir_str),
+            "raw storage error leaked in warning: {w:?}"
+        );
+    }
+
+    s2.on_button(keel_render::renderer::BUTTON_STAFF_MENU, true);
+    let overlay = s2.overlay_commands(2160, 3840);
+    assert!(
+        overlay.contains("PRIZE TIER 1 KEPT AS STORED"),
+        "overlay must show plain upsert warning: {overlay}"
+    );
+    assert!(
+        !overlay.contains(secret_id)
+            && !overlay.contains("start_stock")
+            && !overlay.contains(&dir_str),
+        "overlay leaked tier id, path, or raw error: {overlay}"
+    );
+
+    // 3. Block <dir>/reports with a regular file so export fails with a path error.
+    let reports_blocker = dir.0.join("reports");
+    std::fs::write(&reports_blocker, "blocker").unwrap();
+    s2.on_button(keel_render::renderer::BUTTON_OK_BOOST, true);
+    let export_overlay = s2.overlay_commands(2160, 3840);
+    assert_eq!(
+        s2.staff_status, "EXPORT FAILED",
+        "export error must keep only plain words, got: {:?}",
+        s2.staff_status
+    );
+    assert!(
+        export_overlay.contains("EXPORT FAILED")
+            && !export_overlay.contains(&dir_str)
+            && !export_overlay.contains("reports"),
+        "export overlay leaked path or raw error: {export_overlay}"
+    );
+
+    // 4. Read-only keel.db forces ride save, restock, and new-event failures.
+    let db_path = dir.0.join("keel.db");
+    let mut perms = std::fs::metadata(&db_path).unwrap().permissions();
+    perms.set_readonly(true);
+    std::fs::set_permissions(&db_path, perms).unwrap();
+    let mut ro = KeelSession::with_storage(
+        SkinPack {
+            prize_tiers: vec![tier(secret_id, 60_000, 5, false, 0)],
+            ..SkinPack::default()
+        },
+        None,
+        &dir.0,
+    )
+    .unwrap();
+    let mut clock = 0u64;
+    finish_ride(&mut ro, &mut clock, 20_000, 1_100);
+    let save_err = ro
+        .storage_warnings
+        .iter()
+        .find(|w| w.starts_with("ride not saved"))
+        .cloned();
+    if let Some(msg) = save_err {
+        assert_eq!(msg, "ride not saved", "raw save error leaked: {msg:?}");
+    }
+    ro.on_button(keel_render::renderer::BUTTON_STAFF_MENU, true);
+    ro.on_button(keel_render::renderer::BUTTON_LEFT, true);
+    let ro_restock = ro.staff_status.clone();
+    assert!(
+        !ro_restock.contains(&dir_str)
+            && !ro_restock.contains("keel.db")
+            && !ro_restock.contains("readonly"),
+        "restock error leaked raw error/path: {ro_restock:?}"
+    );
+    ro.on_button(keel_render::renderer::BUTTON_RIGHT, true);
+    let ro_new_event = ro.staff_status.clone();
+    assert!(
+        !ro_new_event.contains(&dir_str)
+            && !ro_new_event.contains("keel.db")
+            && !ro_new_event.contains("readonly"),
+        "new event error leaked raw error/path: {ro_new_event:?}"
+    );
+    drop(ro);
+    drop(s2);
+    // Restore writable permission so TempDir cleanup succeeds on Windows.
+    let mut perms = std::fs::metadata(&db_path).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    perms.set_readonly(false);
+    let _ = std::fs::set_permissions(&db_path, perms);
+}

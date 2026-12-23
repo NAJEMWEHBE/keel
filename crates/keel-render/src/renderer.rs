@@ -412,7 +412,7 @@ impl KeelSession {
                 BUTTON_OK_BOOST => {
                     let msg = match self.export_staff_reports() {
                         Ok(paths) => format!("EXPORTED {}", file_name(&paths.summary_json)),
-                        Err(e) => format!("EXPORT FAILED: {e}"),
+                        Err(e) => crate::storage::staff_error_label("EXPORT FAILED", e),
                     };
                     self.staff_status = clamp_staff_line(&msg);
                 }
@@ -420,7 +420,10 @@ impl KeelSession {
                     let msg = match self.staff_restock_prizes() {
                         Ok(()) if self.has_restockable_prizes() => STAFF_PRIZES_RESTOCKED.into(),
                         Ok(()) => STAFF_NOTHING_TO_RESTOCK.into(),
-                        Err(e) => format!("RESTOCK FAILED: {e}"),
+                        Err(e) if self.prizes_disabled_reason.is_some() => {
+                            format!("RESTOCK FAILED: {e}")
+                        }
+                        Err(e) => crate::storage::staff_error_label("RESTOCK FAILED", e),
                     };
                     self.staff_status = clamp_staff_line(&msg);
                 }
@@ -432,7 +435,7 @@ impl KeelSession {
                     );
                     let msg = match self.staff_new_event(&name) {
                         Ok(()) => "NEW EVENT STARTED".into(),
-                        Err(e) => format!("NEW EVENT FAILED: {e}"),
+                        Err(e) => crate::storage::staff_error_label("NEW EVENT FAILED", e),
                     };
                     self.staff_status = clamp_staff_line(&msg);
                 }
@@ -559,7 +562,7 @@ impl KeelSession {
                     Ok(tier) => self.last_prize_tier = tier,
                     Err(e) => crate::storage::push_warning_once(
                         &mut self.storage_warnings,
-                        format!("prize award failed: {e}"),
+                        crate::storage::staff_error_label("prize award failed", e),
                     ),
                 }
                 self.sync_primary_in_memory_slot();
@@ -581,7 +584,7 @@ impl KeelSession {
                 // Never award a prize for a ride the database did not keep.
                 crate::storage::push_warning_once(
                     &mut self.storage_warnings,
-                    format!("ride not saved: {e}"),
+                    crate::storage::staff_error_label("ride not saved", e),
                 );
                 self.staff_status = self.default_staff_status();
                 return;
@@ -593,13 +596,13 @@ impl KeelSession {
             Ok(tier) => self.last_prize_tier = tier,
             Err(e) => crate::storage::push_warning_once(
                 &mut self.storage_warnings,
-                format!("prize award failed: {e}"),
+                crate::storage::staff_error_label("prize award failed", e),
             ),
         }
         if let Err(e) = storage.load_prize(&mut self.engine, &self.skin) {
             crate::storage::push_warning_once(
                 &mut self.storage_warnings,
-                format!("prize reload failed: {e}"),
+                crate::storage::staff_error_label("prize reload failed", e),
             );
         }
         match storage.leaderboard() {
@@ -609,7 +612,7 @@ impl KeelSession {
             }
             Err(e) => crate::storage::push_warning_once(
                 &mut self.storage_warnings,
-                format!("leaderboard reload failed: {e}"),
+                crate::storage::staff_error_label("leaderboard reload failed", e),
             ),
         }
         self.clear_save_warnings();
@@ -636,7 +639,7 @@ impl KeelSession {
             Err(e) => {
                 crate::storage::push_warning_once(
                     &mut self.storage_warnings,
-                    format!("abandoned ride not saved: {e}"),
+                    crate::storage::staff_error_label("abandoned ride not saved", e),
                 );
                 self.staff_status = self.default_staff_status();
             }

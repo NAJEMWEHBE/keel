@@ -106,6 +106,20 @@ fn failed_db_open_disables_stocked_and_capped_prizes_across_restarts() {
             "opening staff menu cleared the reason: {:?}",
             handle.session.staff_status
         );
+        let blocker_str = blocker.to_string_lossy().into_owned();
+        assert_eq!(
+            handle.session.staff_status, "storage disabled",
+            "storage disabled must not leak raw error or path to staff_status: {:?}",
+            handle.session.staff_status
+        );
+        let overlay = handle.session.overlay_commands(1080, 1920);
+        assert!(
+            overlay.contains("storage disabled")
+                && !overlay.contains(&blocker_str)
+                && !overlay.contains("keel-android-db-blocker")
+                && !overlay.contains("cannot create"),
+            "storage disabled leaked path or raw error to overlay: {overlay}"
+        );
         // Starting a new event must not re-enable prizes.
         handle.session.staff_new_event("After Failure").unwrap();
         assert_eq!(

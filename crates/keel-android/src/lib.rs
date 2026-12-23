@@ -203,7 +203,10 @@ impl AndroidAppHandle {
                 Ok(session) => session,
                 Err(e) => {
                     let mut session = KeelSession::with_assets(skin, models_dir);
-                    session.disable_prizes(format!("storage disabled: {e}"));
+                    session.disable_prizes(keel_render::storage::staff_error_label(
+                        "storage disabled",
+                        e,
+                    ));
                     session
                 }
             },

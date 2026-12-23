@@ -55,13 +55,13 @@ Checked via `crates/keel-core/tests/hidden_rules.rs` and `crates/keel-db/tests/h
 - **Zone/event bounds (`brain.rs`, `world.rs`, `skin.rs`)**: `zone_index(0..=8)`, `zone_for_progress`, and empty-zone `zone_label` all stay in range. Pass.
 - **NaN / zero sizes (`brain.rs`, `spline.rs`)**:
   - Plain fault fixed: `RideEngine::progress_fraction` returned `NaN` when `track_length_mm == 0` (direct field mutation or deserialization); now returns `0.0`.
-  - Plain fault fixed: `SplineTrack::sample_position` returned `NaN` when `t` was `NaN`; now clamps non-finite inputs to `0.0` (matching `world.rs::zone_tint`).
+  - Plain fault fixed: `SplineTrack::sample_position` returned `NaN` when `t` was `NaN`; now maps `NaN` to `0.0` and clamps finite and infinite inputs to `[0.0, 1.0]` (`+infinity` returns `1.0`).
 
 ### Reported without changing behavior
 
-- **Prizes / odds / difficulty (left unchanged)**:
-  - `KeelSession` in-memory mode only tracks `skin.prize_tiers.first()`.
-  - `SessionStorage::award` tries qualifying tiers in skin array order (first qualifying wins, not necessarily rarest/`min(max_time_ms)`).
+- **Prizes / odds / difficulty (updated in PR #13)**:
+  - `KeelSession` in-memory mode now tracks every winnable tier in `in_memory_prizes` and shares `award_best_tier` with SQLite (disabled by default without lasting storage; tests/previews opt in via `with_in_memory_prizes`).
+  - `SessionStorage::award` now selects the best qualifying tier (strictest `max_time_ms`, ties keep skin order, `max_time_ms == 0` and configured `stock == 0` skipped) via `award_best_tier`.
   - `charge_gain` truncates `dt_ms / 10` per tick (protocol rule), so sub-10 ms frames gain 0 charge.
 - **Clock & edge assumptions (left unchanged)**:
   - `CadenceTracker::expire_if_stale` uses `now_ms.saturating_sub(last)`, so a backward clock prevents expiry until the clock catches up (matches `CscPacketParser.java`).
