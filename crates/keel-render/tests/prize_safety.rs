@@ -339,6 +339,105 @@ fn in_memory_and_sqlite_stores_match_on_random_tiers_order_stock_and_caps() {
 }
 
 #[test]
+fn staff_menu_overlay_shows_stock_zero_warning_after_opening() {
+    let dir = TempDir::new("menu-stock-zero-overlay");
+    let mut clock = 0u64;
+
+    let skin_v1 = SkinPack {
+        prize_tiers: vec![tier("gold", 60_000, 3, false, 0)],
+        ..SkinPack::default()
+    };
+    let mut s1 = KeelSession::with_storage(skin_v1, None, &dir.0).unwrap();
+    finish_ride(&mut s1, &mut clock, 20_000, 1_100);
+    drop(s1);
+
+    let skin_v2 = SkinPack {
+        prize_tiers: vec![tier("gold", 60_000, 0, false, 0)],
+        ..SkinPack::default()
+    };
+    let mut s2 = KeelSession::with_storage(skin_v2, None, &dir.0).unwrap();
+    // Open the menu the way staff do and assert on the actual drawn overlay text.
+    s2.on_button(keel_render::renderer::BUTTON_STAFF_MENU, true);
+    let overlay = s2.overlay_commands(2160, 3840);
+    assert!(
+        overlay.contains("gold") && overlay.contains("stock 0"),
+        "opened staff menu overlay must show stock-0 warning for gold: {overlay}"
+    );
+}
+
+#[test]
+fn staff_menu_overlay_shows_all_boot_warnings_not_only_last() {
+    let dir = TempDir::new("menu-all-warnings");
+    let skin = SkinPack {
+        prize_tiers: vec![
+            tier("gold", 60_000, 0, false, 0),
+            tier("silver", 60_000, 0, false, 0),
+        ],
+        ..SkinPack::default()
+    };
+    let mut session = KeelSession::with_storage(skin, None, &dir.0).unwrap();
+    session.on_button(keel_render::renderer::BUTTON_STAFF_MENU, true);
+    let overlay = session.overlay_commands(2160, 3840);
+    assert!(
+        overlay.contains("gold") && overlay.contains("silver"),
+        "staff menu overlay must show every boot warning, got: {overlay}"
+    );
+}
+
+#[test]
+fn in_memory_restock_refills_all_depleted_tiers() {
+    let skin = SkinPack {
+        prize_tiers: vec![
+            tier("gold", 15_000, 1, false, 0),
+            tier("bronze", 60_000, 1, false, 0),
+        ],
+        ..SkinPack::default()
+    };
+    let mut clock = 0u64;
+    let mut session = KeelSession::new(skin).with_in_memory_prizes();
+
+    finish_ride(&mut session, &mut clock, 20_000, 1_100);
+    assert_eq!(session.last_prize_tier.as_deref(), Some("gold"));
+    finish_ride(&mut session, &mut clock, 20_000, 1_100);
+    assert_eq!(session.last_prize_tier.as_deref(), Some("bronze"));
+    finish_ride(&mut session, &mut clock, 20_000, 1_100);
+    assert_eq!(session.last_prize_tier, None);
+
+    session.on_button(keel_render::renderer::BUTTON_STAFF_MENU, true);
+    session.on_button(keel_render::renderer::BUTTON_LEFT, true);
+    assert_eq!(session.staff_status, "PRIZES RESTOCKED");
+
+    finish_ride(&mut session, &mut clock, 20_000, 1_100);
+    assert_eq!(
+        session.last_prize_tier.as_deref(),
+        Some("gold"),
+        "restock must refill gold in memory"
+    );
+    finish_ride(&mut session, &mut clock, 20_000, 1_100);
+    assert_eq!(
+        session.last_prize_tier.as_deref(),
+        Some("bronze"),
+        "restock must refill bronze in memory"
+    );
+}
+
+#[test]
+fn restock_when_every_tier_stock_is_zero_says_nothing_to_restock() {
+    let dir = TempDir::new("restock-all-zero");
+    let skin = SkinPack {
+        prize_tiers: vec![tier("gold", 60_000, 0, false, 0)],
+        ..SkinPack::default()
+    };
+    let mut session = KeelSession::with_storage(skin, None, &dir.0).unwrap();
+    session.on_button(keel_render::renderer::BUTTON_STAFF_MENU, true);
+    session.on_button(keel_render::renderer::BUTTON_LEFT, true);
+    assert_eq!(
+        session.staff_status, "NOTHING TO RESTOCK",
+        "restocking with every tier at stock 0 must not claim PRIZES RESTOCKED"
+    );
+}
+
+#[test]
 fn prize_safety_property_random_order_stock_caps_and_restarts() {
     let mut rng = Rng::new(SEED ^ 0x42);
 

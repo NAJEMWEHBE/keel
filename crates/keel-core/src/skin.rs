@@ -101,6 +101,15 @@ impl Default for SkinPack {
 impl SkinPack {
     pub fn from_json_str(json: &str) -> Result<Self, serde_json::Error> {
         let pack: Self = serde_json::from_str(json)?;
+        let mut seen = std::collections::HashSet::with_capacity(pack.prize_tiers.len());
+        for tier in &pack.prize_tiers {
+            if !seen.insert(tier.id.as_str()) {
+                return Err(serde::de::Error::custom(format!(
+                    "duplicate prize tier id {:?}",
+                    tier.id
+                )));
+            }
+        }
         Ok(pack)
     }
 

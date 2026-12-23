@@ -140,6 +140,8 @@ pub struct KeelSession {
 }
 
 const NO_DATA_DIR_REASON: &str = "storage disabled: no data directory";
+const STAFF_PRIZES_RESTOCKED: &str = "PRIZES RESTOCKED";
+const STAFF_NOTHING_TO_RESTOCK: &str = "NOTHING TO RESTOCK";
 
 fn build_in_memory_slots(skin: &SkinPack) -> std::collections::HashMap<String, keel_core::PrizeSlot> {
     skin.prize_tiers_best_first()
@@ -293,11 +295,23 @@ impl KeelSession {
             &mut session.storage_warnings,
         )?;
         storage.load_into(&mut session.engine, &session.skin)?;
-        if let Some(last_warn) = session.storage_warnings.last() {
-            session.staff_status = last_warn.clone();
-        }
+        session.staff_status = session.default_staff_status();
         session.storage = Some(storage);
         Ok(session)
+    }
+
+    fn default_staff_status(&self) -> String {
+        if let Some(reason) = &self.prizes_disabled_reason {
+            return reason.clone();
+        }
+        self.storage_warnings.join(" | ")
+    }
+
+    fn has_restockable_prizes(&self) -> bool {
+        self.skin
+            .prize_tiers_best_first()
+            .into_iter()
+            .any(|t| t.stock > 0)
     }
 
     pub fn has_storage(&self) -> bool {
@@ -351,7 +365,8 @@ impl KeelSession {
                 }
                 BUTTON_LEFT => {
                     self.staff_status = match self.staff_restock_prizes() {
-                        Ok(()) => "PRIZES RESTOCKED".into(),
+                        Ok(()) if self.has_restockable_prizes() => STAFF_PRIZES_RESTOCKED.into(),
+                        Ok(()) => STAFF_NOTHING_TO_RESTOCK.into(),
                         Err(e) => format!("RESTOCK FAILED: {e}"),
                     };
                 }
@@ -393,7 +408,7 @@ impl KeelSession {
             }
             BUTTON_STAFF_MENU => {
                 self.staff_menu_open = true;
-                self.staff_status = self.prizes_disabled_reason.clone().unwrap_or_default();
+                self.staff_status = self.default_staff_status();
             }
             BUTTON_LEFT | BUTTON_RIGHT if self.engine.state == RideState::Attract => {
                 self.language = self.language.toggle();
@@ -561,6 +576,9 @@ impl KeelSession {
     pub fn staff_restock_prizes(&mut self) -> Result<(), String> {
         if let Some(reason) = &self.prizes_disabled_reason {
             return Err(format!("prizes disabled: {reason}"));
+        }
+        if !self.has_restockable_prizes() {
+            return Ok(());
         }
         match self.storage.as_mut() {
             Some(storage) => {
