@@ -20,6 +20,7 @@ public final class KeelActivity extends Activity implements SurfaceHolder.Callba
     private SurfaceHolder pendingHolder;
     private int pendingWidth, pendingHeight;
     private String skin;
+    private KeelOverlay overlay;
     private BleCadenceClient ble;
     private volatile RattleOracle oracle;
     private ButtonMapper buttons = new ButtonMapper();
@@ -45,6 +46,16 @@ public final class KeelActivity extends Activity implements SurfaceHolder.Callba
         startModelExtraction();
         ble = new BleCadenceClient(this, this);
         SurfaceView view = new SurfaceView(this);
+        // Size the scene buffer only. Touch coordinates and the overlay
+        // remain in the native window's coordinate space.
+        android.util.DisplayMetrics screen = getResources().getDisplayMetrics();
+        sizeScene(view, screen.widthPixels, screen.heightPixels);
+        view.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+            int w = r - l, h = b - t;
+            if (w > 0 && h > 0 && (w != or - ol || h != ob - ot)) {
+                sizeScene(view, w, h);
+            }
+        });
         view.getHolder().addCallback(this);
         view.setOnClickListener(v -> pulse(ButtonMapper.OK_BOOST));
         view.setOnTouchListener((v, event) -> {
@@ -56,7 +67,11 @@ public final class KeelActivity extends Activity implements SurfaceHolder.Callba
             }
             return true;
         });
-        setContentView(view);
+        android.widget.FrameLayout root = new android.widget.FrameLayout(this);
+        root.addView(view);
+        overlay = new KeelOverlay(this);
+        root.addView(overlay);
+        setContentView(root);
         new Thread(() -> {
             RattleOracle candidate = new RattleOracle(new File(getApplicationInfo().nativeLibraryDir),
                     asset("qemu.sha256", ""), asset("oracle.sha256", ""));
@@ -68,6 +83,14 @@ public final class KeelActivity extends Activity implements SurfaceHolder.Callba
                 break;
             }
         }
+    }
+
+    private static void sizeScene(SurfaceView view, int w, int h) {
+        if (w < 1 || h < 1) return;
+        // 972 x 1728 at 9:16 leaves room for four coverage samples per pixel.
+        float scale = Math.min(1f, 1728f / Math.max(w, h));
+        view.getHolder().setFixedSize(Math.max(1, Math.round(w * scale)),
+                Math.max(1, Math.round(h * scale)));
     }
 
     @Override public void onWindowFocusChanged(boolean focus) {
@@ -204,6 +227,7 @@ public final class KeelActivity extends Activity implements SurfaceHolder.Callba
         if (attached) {
             if (buttons.poll(now())) pulse(ButtonMapper.STAFF_MENU);
             KeelNative.nativeTickAndRender(handle, now());
+            overlay.refresh(handle, frameTimeNanos);
         }
         Choreographer.getInstance().postFrameCallback(this);
     }

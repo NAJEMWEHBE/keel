@@ -57,6 +57,47 @@ struct GpuMesh {
     index_count: u32,
     material_bg: wgpu::BindGroup,
     static_instances: Option<(wgpu::Buffer, u32)>,
+    sections: Vec<Section>,
+    models: Vec<Mat4>,
+}
+
+struct Section {
+    indices: std::ops::Range<u32>,
+    lo: Vec3,
+    hi: Vec3,
+}
+
+// Reject only when the entire box is outside one WebGPU clip plane.
+fn visible(m: Mat4, lo: Vec3, hi: Vec3) -> bool {
+    let (x, y, z, w) = (m.row(0), m.row(1), m.row(2), m.row(3));
+    [w + x, w - x, w + y, w - y, z, w - z].into_iter().all(|p| {
+        let n = p.truncate();
+        n.dot((lo + hi) * 0.5) + p.w + n.abs().dot((hi - lo) * 0.5) >= 0.0
+    })
+}
+
+// Sort once along the dive axis. Bounds include all three vertices even
+// when a triangle straddles a section or crosses the camera position.
+fn section_indices(vertices: &[Vertex], indices: &[u32]) -> (Vec<u32>, Vec<Section>) {
+    let mut bins = std::collections::BTreeMap::<i32, Vec<u32>>::new();
+    for tri in indices.as_chunks::<3>().0 {
+        let z = tri.iter().map(|&i| vertices[i as usize].position[2]).sum::<f32>() / 3.0;
+        bins.entry((z / 12.0).floor() as i32).or_default().extend_from_slice(tri);
+    }
+    let mut sorted = Vec::with_capacity(indices.len());
+    let mut sections = Vec::new();
+    for bin in bins.into_values() {
+        let start = sorted.len() as u32;
+        let (mut lo, mut hi) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+        for i in bin {
+            let p = Vec3::from_array(vertices[i as usize].position);
+            lo = lo.min(p);
+            hi = hi.max(p);
+            sorted.push(i);
+        }
+        sections.push(Section { indices: start..sorted.len() as u32, lo, hi });
+    }
+    (sorted, sections)
 }
 
 /// Complete game session state driven identically on Windows, macOS, Linux, and Android.
@@ -105,6 +146,11 @@ fn prize_slot_from_skin(skin: &SkinPack) -> (bool, keel_core::PrizeSlot) {
 }
 
 impl KeelSession {
+    /// Compact display list for hosts that composite their own native HUD.
+    pub fn overlay_commands(&self, width: u32, height: u32) -> String {
+        crate::text::Overlay::default().encode(&build_hud_snapshot(self, width, height))
+    }
+
     pub fn new(skin: SkinPack) -> Self {
         Self::with_world(skin.clone(), WorldScene::build_deep_sea(&skin))
     }
@@ -510,14 +556,31 @@ pub struct KeelRenderer {
     fx_vertex_count: u32,
     hud_bgl: wgpu::BindGroupLayout,
     hud_sampler: wgpu::Sampler,
-    hud_tex: wgpu::Texture,
-    hud_bg: wgpu::BindGroup,
-    hud_canvas: CairoHudCanvas,
+    pixel_hud: Option<PixelHud>,
     meshes: Vec<GpuMesh>,
     depth_view: wgpu::TextureView,
+    edge_color: Option<wgpu::TextureView>,
+    samples: u32,
     width: u32,
     height: u32,
     format: wgpu::TextureFormat,
+}
+
+struct PixelHud {
+    texture: wgpu::Texture,
+    group: wgpu::BindGroup,
+    canvas: CairoHudCanvas,
+}
+
+fn edge_samples(color: wgpu::TextureFormatFeatureFlags, depth: wgpu::TextureFormatFeatureFlags) -> u32 {
+    use wgpu::TextureFormatFeatureFlags as Flags;
+    if color.contains(Flags::MULTISAMPLE_X4 | Flags::MULTISAMPLE_RESOLVE)
+        && depth.contains(Flags::MULTISAMPLE_X4)
+    {
+        4
+    } else {
+        1
+    }
 }
 
 impl KeelRenderer {
@@ -529,6 +592,36 @@ impl KeelRenderer {
         height: u32,
         world: &WorldScene,
     ) -> Self {
+        Self::with_samples(device, queue, format, width, height, world, 1)
+    }
+
+    /// Match color and depth sample counts. Keep presentation and HUD single-sampled.
+    pub fn antialiased(
+        adapter: &wgpu::Adapter,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+        world: &WorldScene,
+    ) -> Self {
+        let samples = edge_samples(
+            adapter.get_texture_format_features(format).flags,
+            adapter.get_texture_format_features(wgpu::TextureFormat::Depth24Plus).flags,
+        );
+        Self::with_samples(device, queue, format, width, height, world, samples)
+    }
+
+    fn with_samples(
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+        world: &WorldScene,
+        samples: u32,
+    ) -> Self {
+        let multisample = wgpu::MultisampleState { count: samples, ..Default::default() };
         let width = width.max(1);
         let height = height.max(1);
 
@@ -585,7 +678,7 @@ impl KeelRenderer {
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
@@ -677,13 +770,13 @@ impl KeelRenderer {
             layout: Some(&pipeline_layout_3d),
             vertex: wgpu::VertexState {
                 module: &shader_3d,
-                entry_point: Some("vs_main"),
+                entry_point: Some(if cfg!(target_os = "android") { "vs_mobile" } else { "vs_main" }),
                 buffers: &[vertex_layout.clone(), instance_layout.clone()],
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader_3d,
-                entry_point: Some("fs_main"),
+                entry_point: Some(if cfg!(target_os = "android") { "fs_mobile" } else { "fs_main" }),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
                     blend: Some(wgpu::BlendState::REPLACE),
@@ -704,7 +797,7 @@ impl KeelRenderer {
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             }),
-            multisample: wgpu::MultisampleState::default(),
+            multisample,
             multiview: None,
             cache: None,
         });
@@ -748,7 +841,7 @@ impl KeelRenderer {
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             }),
-            multisample: wgpu::MultisampleState::default(),
+            multisample,
             multiview: None,
             cache: None,
         });
@@ -805,7 +898,7 @@ impl KeelRenderer {
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             }),
-            multisample: wgpu::MultisampleState::default(),
+            multisample,
             multiview: None,
             cache: None,
         });
@@ -884,8 +977,7 @@ impl KeelRenderer {
             mapped_at_creation: false,
         });
 
-        let (hud_tex, hud_bg) = create_hud_texture(&device, &hud_bgl, &hud_sampler, width, height);
-        let depth_view = create_depth_view(&device, width, height);
+        let (depth_view, edge_color) = scene_targets(&device, width, height, format, samples);
 
         Self {
             device,
@@ -901,11 +993,11 @@ impl KeelRenderer {
             fx_vertex_count,
             hud_bgl,
             hud_sampler,
-            hud_tex,
-            hud_bg,
-            hud_canvas: CairoHudCanvas::new(width, height),
+            pixel_hud: None,
             meshes,
             depth_view,
+            edge_color,
+            samples,
             width,
             height,
             format,
@@ -930,15 +1022,21 @@ impl KeelRenderer {
         if w != self.width || h != self.height {
             self.width = w;
             self.height = h;
-            self.depth_view = create_depth_view(&self.device, w, h);
-            let (tex, bg) = create_hud_texture(&self.device, &self.hud_bgl, &self.hud_sampler, w, h);
-            self.hud_tex = tex;
-            self.hud_bg = bg;
-            self.hud_canvas.resize(w, h);
+            (self.depth_view, self.edge_color) = scene_targets(&self.device, w, h, self.format, self.samples);
+            self.pixel_hud = None;
         }
     }
 
     pub fn render_to_view(&mut self, target_view: &wgpu::TextureView, session: &KeelSession) {
+        self.render(target_view, session, false);
+    }
+
+    /// Mobile host supplies a separate, native-resolution overlay.
+    pub fn render_scene(&mut self, target_view: &wgpu::TextureView, session: &KeelSession) {
+        self.render(target_view, session, true);
+    }
+
+    fn render(&mut self, target_view: &wgpu::TextureView, session: &KeelSession, mobile: bool) {
         let progress = session.active_progress();
         let frame = session.world.track.sample_frame(progress);
 
@@ -949,7 +1047,7 @@ impl KeelRenderer {
         let cam_pos = frame.position - frame.forward * 8.8 + frame.up * 2.9;
         let cam_target = frame.position + frame.forward * 14.5 + frame.up * 0.25;
         let view = Mat4::look_at_rh(cam_pos, cam_target, Vec3::Y);
-        let proj = Mat4::perspective_rh(fov_deg.to_radians(), aspect, 0.25, 320.0);
+        let proj = Mat4::perspective_rh(fov_deg.to_radians(), aspect, 0.25, if mobile { 95.0 } else { 320.0 });
         let view_proj = proj * view;
 
         let (fog, sky_fog, tint) = water_colors(&session.skin, progress);
@@ -1002,11 +1100,20 @@ impl KeelRenderer {
             .write_buffer(&self.dynamic_instance_buf, 0, bytemuck::cast_slice(&dyn_instances));
 
         // Update crisp native Cairo Arabic RTL + English HUD texture if changed
-        let snap = build_hud_snapshot(session, self.width, self.height);
-        if let Some(rgba) = self.hud_canvas.update(&snap) {
+        if !mobile && self.pixel_hud.is_none() {
+            let (texture, group) = create_hud_texture(
+                &self.device, &self.hud_bgl, &self.hud_sampler, self.width, self.height,
+            );
+            self.pixel_hud = Some(PixelHud {
+                texture, group, canvas: CairoHudCanvas::new(self.width, self.height),
+            });
+        }
+        if !mobile && let Some(hud) = self.pixel_hud.as_mut()
+            && let Some(rgba) = hud.canvas.update(&build_hud_snapshot(session, self.width, self.height))
+        {
             self.queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
-                    texture: &self.hud_tex,
+                    texture: &hud.texture,
                     mip_level: 0,
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
@@ -1035,8 +1142,8 @@ impl KeelRenderer {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("keel-3d-pbr-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target_view,
-                    resolve_target: None,
+                    view: self.edge_color.as_ref().unwrap_or(target_view),
+                    resolve_target: self.edge_color.as_ref().map(|_| target_view),
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
                             r: fog[0] as f64,
@@ -1044,14 +1151,15 @@ impl KeelRenderer {
                             b: fog[2] as f64,
                             a: 1.0,
                         }),
-                        store: wgpu::StoreOp::Store,
+                        // Only the resolved image survives the tile pass.
+                        store: if self.edge_color.is_some() { wgpu::StoreOp::Discard } else { wgpu::StoreOp::Store },
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &self.depth_view,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Store,
+                        store: wgpu::StoreOp::Discard,
                     }),
                     stencil_ops: None,
                 }),
@@ -1062,19 +1170,8 @@ impl KeelRenderer {
             pass.set_pipeline(&self.pipeline_3d);
             pass.set_bind_group(0, &self.camera_bind_group, &[]);
 
-            for mesh in &self.meshes {
-                if let Some((inst_buf, inst_count)) = &mesh.static_instances
-                    && *inst_count > 0
-                    && mesh.index_count > 0
-                {
-                    pass.set_bind_group(1, &mesh.material_bg, &[]);
-                    pass.set_vertex_buffer(0, mesh.vertex_buf.slice(..));
-                    pass.set_vertex_buffer(1, inst_buf.slice(..));
-                    pass.set_index_buffer(mesh.index_buf.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(0..mesh.index_count, 0, 0..*inst_count);
-                }
-            }
-
+            // The opaque hull is in front of the corridor. Populate depth
+            // first so the GPU can reject hidden scenery before shading.
             let inst_stride = std::mem::size_of::<InstanceRaw>() as u64;
             for &mesh_id in &session.world.sub_mesh_ids {
                 draw_dynamic_mesh(&mut pass, &self.meshes, mesh_id, &self.dynamic_instance_buf, 0, inst_stride);
@@ -1089,6 +1186,31 @@ impl KeelRenderer {
                     inst_stride,
                 );
             }
+
+            for mesh in &self.meshes {
+                if let Some((inst_buf, inst_count)) = &mesh.static_instances
+                    && *inst_count > 0
+                    && mesh.index_count > 0
+                {
+                    pass.set_bind_group(1, &mesh.material_bg, &[]);
+                    pass.set_vertex_buffer(0, mesh.vertex_buf.slice(..));
+                    pass.set_vertex_buffer(1, inst_buf.slice(..));
+                    pass.set_index_buffer(mesh.index_buf.slice(..), wgpu::IndexFormat::Uint32);
+                    if mobile {
+                        for (i, model) in mesh.models.iter().enumerate() {
+                            let mvp = view_proj * *model;
+                            for section in &mesh.sections {
+                                if visible(mvp, section.lo, section.hi) {
+                                    pass.draw_indexed(section.indices.clone(), 0, i as u32..i as u32 + 1);
+                                }
+                            }
+                        }
+                    } else {
+                        pass.draw_indexed(0..mesh.index_count, 0, 0..*inst_count);
+                    }
+                }
+            }
+
             // Translucent amber-cyan turbine halo rings, added over the opaque scene.
             if boost_active {
                 pass.set_pipeline(&self.pipeline_glow);
@@ -1113,7 +1235,7 @@ impl KeelRenderer {
         }
 
         // Single-draw crisp native 4K Cairo RTL HUD overlay
-        {
+        if !mobile && let Some(hud) = &self.pixel_hud {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("keel-hud-cairo-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1129,7 +1251,7 @@ impl KeelRenderer {
                 occlusion_query_set: None,
             });
             pass.set_pipeline(&self.pipeline_hud);
-            pass.set_bind_group(0, &self.hud_bg, &[]);
+            pass.set_bind_group(0, &hud.group, &[]);
             pass.draw(0..3, 0..1);
         }
 
@@ -1273,7 +1395,7 @@ fn draw_dynamic_mesh<'a>(
 
 fn build_hud_snapshot(session: &KeelSession, width: u32, height: u32) -> HudSnapshot {
     let prog = session.active_progress();
-    let zone_idx = session.engine.zone_index(session.skin.zones.len().max(1));
+    let zone_idx = (prog * session.skin.zones.len() as f32).floor() as usize;
     let is_ar = session.language == Language::Ar;
     HudSnapshot {
         width,
@@ -1417,9 +1539,14 @@ fn upload_single_pbr_mesh(
         contents: bytemuck::cast_slice(&prim.mesh.vertices),
         usage: wgpu::BufferUsages::VERTEX,
     });
+    let (sorted, sections) = if instances.is_empty() {
+        (Vec::new(), Vec::new())
+    } else {
+        section_indices(&prim.mesh.vertices, &prim.mesh.indices)
+    };
     let index_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("keel-mesh-ibo"),
-        contents: bytemuck::cast_slice(&prim.mesh.indices),
+        contents: bytemuck::cast_slice(if sorted.is_empty() { &prim.mesh.indices } else { &sorted }),
         usage: wgpu::BufferUsages::INDEX,
     });
 
@@ -1487,6 +1614,8 @@ fn upload_single_pbr_mesh(
     };
 
     GpuMesh {
+        sections,
+        models: instances.iter().map(|i| Mat4::from_cols_array_2d(&i.model)).collect(),
         vertex_buf,
         index_buf,
         index_count: prim.mesh.indices.len() as u32,
@@ -1566,18 +1695,21 @@ fn create_hud_texture(
     (tex, bg)
 }
 
-fn create_depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
-    let tex = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("keel-depth"),
+fn scene_targets(
+    device: &wgpu::Device, width: u32, height: u32, format: wgpu::TextureFormat, samples: u32,
+) -> (wgpu::TextureView, Option<wgpu::TextureView>) {
+    let attachment = |label, fmt| device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
         size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
         mip_level_count: 1,
-        sample_count: 1,
+        sample_count: samples,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Depth24Plus,
+        format: fmt,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
-    });
-    tex.create_view(&wgpu::TextureViewDescriptor::default())
+    }).create_view(&wgpu::TextureViewDescriptor::default());
+    (attachment("keel-depth", wgpu::TextureFormat::Depth24Plus),
+     (samples > 1).then(|| attachment("keel-edges", format)))
 }
 
 fn lerp_rgb(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
@@ -1592,6 +1724,54 @@ fn lerp_rgb(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edge_sampling_requires_both_attachments_and_resolve() {
+        use wgpu::TextureFormatFeatureFlags as Flags;
+        let depth = Flags::MULTISAMPLE_X4;
+        let color = depth | Flags::MULTISAMPLE_RESOLVE;
+        assert_eq!(edge_samples(color, depth), 4);
+        assert_eq!(edge_samples(color, Flags::empty()), 1);
+        assert_eq!(edge_samples(depth, depth), 1);
+        assert_eq!(edge_samples(Flags::MULTISAMPLE_RESOLVE, depth), 1);
+    }
+
+    #[test]
+    fn corridor_skips_distant_geometry_but_preserves_seams() {
+        let projection = Mat4::perspective_rh(54f32.to_radians(), 9.0 / 16.0, 0.25, 95.0);
+        let sees = |camera_z, lo, hi| {
+            let eye = Vec3::new(0.0, 2.9, camera_z);
+            let vp = projection * Mat4::look_at_rh(eye, eye + Vec3::Z, Vec3::Y);
+            visible(vp, Vec3::new(-14.0, -10.0, lo), Vec3::new(14.0, 15.0, hi))
+        };
+        assert!(sees(106.0, -15.0, 115.0));
+        assert!(sees(106.0, 100.0, 230.0));
+        assert!(!sees(106.0, 215.0, 345.0));
+        assert!(!sees(118.0, -15.0, 115.0));
+    }
+
+    #[test]
+    fn attract_overlay_follows_camera_not_idle_ride_counter() {
+        let mut session = KeelSession::new(SkinPack::default());
+        session.language = Language::En;
+        session.attract_t = 0.72;
+        assert!(session.skin.zones.len() >= 4);
+        assert_eq!(build_hud_snapshot(&session, 2160, 3840).zone_label,
+            session.skin.zone_label(3, Language::En));
+    }
+
+    #[test]
+    fn overlay_sends_native_layout_without_a_pixel_buffer() {
+        let mut session = KeelSession::new(SkinPack::default());
+        let en = session.overlay_commands(2160, 3840);
+        assert!(en.contains("SPEED") && en.contains("DEPTH") && en.contains("3840"));
+        assert!(en.len() < 8192);
+        session.language = Language::Ar;
+        let ar = session.overlay_commands(2160, 3840);
+        assert!(ar.contains("السرعة") && ar.contains("العمق"));
+        session.staff_menu_open = true;
+        assert!(session.overlay_commands(2160, 3840).contains("قائمة المشغّل"));
+    }
 
     #[test]
     fn headless_renderer_produces_non_blank_portrait_frame() {

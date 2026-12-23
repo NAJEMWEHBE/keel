@@ -93,31 +93,79 @@ impl CairoHudCanvas {
         };
         self.resize(snap.width, snap.height);
 
-        let w = self.width as f32;
-        let h = self.height as f32;
+        if full_clear_needed {
+            self.pixels.fill(0);
+        } else {
+            self.clear_rows(0, (self.height as f32 * 0.16) as i32);
+            self.clear_rows((self.height as f32 * 0.85) as i32, self.height as i32);
+        }
+        self.layout(snap);
+
+        self.last_snapshot = Some(snap.clone());
+        Some(&self.pixels)
+    }
+
+    fn clear_rows(&mut self, y0: i32, y1: i32) {
+        let start = y0.max(0).min(self.height as i32) as usize;
+        let end = y1.max(0).min(self.height as i32) as usize;
+        if end > start {
+            let row_bytes = self.width as usize * 4;
+            self.pixels[start * row_bytes..end * row_bytes].fill(0);
+        }
+    }
+
+}
+
+#[derive(Default)]
+pub(crate) struct Overlay(Vec<serde_json::Value>);
+
+impl Overlay {
+    pub fn encode(mut self, snap: &HudSnapshot) -> String {
+        self.layout(snap);
+        serde_json::Value::Array(self.0).to_string()
+    }
+}
+
+impl HudPainter for Overlay {
+    fn draw_text(&mut self, text: &str, x: i32, y: i32, max_w: i32, font_size: f32, weight: Weight, rgba: [u8; 4], align_right: bool) {
+        self.0.push(serde_json::json!(["text", x, y, max_w, font_size, weight == Weight::BLACK, rgba, align_right, text]));
+    }
+
+    fn fill_rect_fast(&mut self, x: i32, y: i32, w: i32, h: i32, rgba: [u8; 4]) {
+        self.0.push(serde_json::json!(["rect", x, y, w, h, rgba]));
+    }
+
+    fn fill_vertical_gradient_fast(&mut self, y0: i32, y1: i32, top: [u8; 4], bot: [u8; 4]) {
+        self.0.push(serde_json::json!(["fade", y0, y1, top, bot]));
+    }
+}
+
+// Share layout, content and localization. Android's hardware canvas draws
+// the commands at display resolution independently of the 3D surface.
+trait HudPainter {
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text(&mut self, text: &str, x: i32, y: i32, max_w: i32, font_size: f32, weight: Weight, rgba: [u8; 4], align_right: bool);
+    fn fill_rect_fast(&mut self, x: i32, y: i32, w: i32, h: i32, rgba: [u8; 4]);
+    fn fill_vertical_gradient_fast(&mut self, y0: i32, y1: i32, top: [u8; 4], bot: [u8; 4]);
+
+    fn layout(&mut self, snap: &HudSnapshot) {
+        let w = snap.width as f32;
+        let h = snap.height as f32;
         let s = (w / 2160.0).min(h / 3840.0).max(0.18);
         let margin_x = (120.0 * s).round() as i32;
         let margin_y = (110.0 * s).round() as i32;
         let is_rtl = snap.language == Language::Ar;
 
-        let top_band_end = ((h * 0.16) as i32).min(self.height as i32);
+        let top_band_end = ((h * 0.16) as i32).min(snap.height as i32);
         let bot_band_start = ((h * 0.85) as i32).max(0);
-
-        if full_clear_needed {
-            self.pixels.fill(0);
-        } else {
-            // Active ride fast path: only zero the compact top and bottom HUD bands (middle 69% untouched!)
-            self.clear_rows(0, top_band_end);
-            self.clear_rows(bot_band_start, self.height as i32);
-        }
 
         // Fast scanline edge scrims (direct row copy — zero per-pixel division!)
         self.fill_vertical_gradient_fast(0, top_band_end, [4, 10, 18, 178], [4, 10, 18, 0]);
-        self.fill_vertical_gradient_fast(bot_band_start, self.height as i32, [4, 10, 18, 0], [4, 10, 18, 200]);
+        self.fill_vertical_gradient_fast(bot_band_start, snap.height as i32, [4, 10, 18, 0], [4, 10, 18, 200]);
 
         // Generous breathing room between 132px numerals and the architectural progress rule
         let rule_y = margin_y + (236.0 * s) as i32;
-        let track_w = (self.width as i32 - margin_x * 2).max(16);
+        let track_w = (snap.width as i32 - margin_x * 2).max(16);
         self.fill_rect_fast(
             margin_x,
             rule_y,
@@ -156,7 +204,7 @@ impl CairoHudCanvas {
 
         let block_w = ((w - (margin_x as f32) * 2.0) * 0.48) as i32;
         let left_x = margin_x;
-        let right_x = self.width as i32 - margin_x - block_w;
+        let right_x = snap.width as i32 - margin_x - block_w;
 
         let (speed_x, depth_x, speed_right_align, depth_right_align) = if is_rtl {
             (right_x, left_x, true, false)
@@ -231,7 +279,7 @@ impl CairoHudCanvas {
 
         // Thin segmented Boost Rail in lower safe band
         let rail_w = track_w;
-        let boost_y = self.height as i32 - margin_y - (135.0 * s) as i32;
+        let boost_y = snap.height as i32 - margin_y - (135.0 * s) as i32;
         self.draw_text(
             boost_lbl,
             if is_rtl { right_x } else { left_x },
@@ -269,7 +317,7 @@ impl CairoHudCanvas {
         }
 
         // Quiet sensor status line aligned with active language direction
-        let foot_y = self.height as i32 - margin_y - (54.0 * s) as i32;
+        let foot_y = snap.height as i32 - margin_y - (54.0 * s) as i32;
         self.draw_text(
             &snap.sensor_label,
             left_x,
@@ -459,20 +507,10 @@ impl CairoHudCanvas {
                 );
             }
         }
-
-        self.last_snapshot = Some(snap.clone());
-        Some(&self.pixels)
     }
+}
 
-    fn clear_rows(&mut self, y0: i32, y1: i32) {
-        let start = y0.max(0).min(self.height as i32) as usize;
-        let end = y1.max(0).min(self.height as i32) as usize;
-        if end > start {
-            let row_bytes = self.width as usize * 4;
-            self.pixels[start * row_bytes..end * row_bytes].fill(0);
-        }
-    }
-
+impl HudPainter for CairoHudCanvas {
     #[allow(clippy::too_many_arguments)]
     fn draw_text(
         &mut self,

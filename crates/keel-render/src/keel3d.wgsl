@@ -158,6 +158,70 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     return vec4<f32>(clamp(a / b, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }
 
+// On tile-based GPUs interpolate smooth light, scatter and fog across
+// triangles. Retain textured albedo, emission and moving light on the surface.
+struct LitVertex {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) diffuse: vec3<f32>,
+    @location(2) fill: vec3<f32>,
+    @location(3) water: vec4<f32>,
+};
+
+@vertex
+fn vs_mobile(v: VertexIn, inst: InstanceIn) -> LitVertex {
+    let model = mat4x4<f32>(inst.m0, inst.m1, inst.m2, inst.m3);
+    let p = model * vec4<f32>(v.position, 1.0);
+    let n = normalize((model * vec4<f32>(v.normal, 0.0)).xyz);
+    let eye = cam.camera_pos.xyz - p.xyz;
+    let dist = length(eye);
+    let dir = eye / max(dist, 0.0001);
+    let light = normalize(cam.light_dir_boost.xyz);
+    let metal = clamp(mat.emissive_and_metal.w, 0.0, 1.0);
+    let sun = max(0.0, dot(n, light));
+    let hemi = n.y * 0.5 + 0.5;
+    let sky = mix(vec3<f32>(0.003, 0.014, 0.042), vec3<f32>(0.05, 0.16, 0.262), hemi * hemi);
+    let diffuse = (1.0 - metal * 0.68) * (sky + vec3<f32>(0.22, 0.57, 0.79) * sun * sqrt(sun));
+    let grazing = 1.0 - max(dot(n, dir), 0.0);
+    let rim = mix(vec3<f32>(0.02, 0.084, 0.128), vec3<f32>(0.39, 0.56, 0.65), metal)
+        * grazing * grazing * grazing * grazing;
+    let shine = max(dot(n, normalize(light + dir)), 0.0);
+    let spec = pow(shine, 100.0 - 75.0 * clamp(mat.roughness_and_flags.x, 0.08, 1.0))
+        * (0.12 + metal * 0.55) * vec3<f32>(0.52, 0.8, 0.96);
+    let up = max(n.y, 0.0);
+    let t = cam.camera_pos.w;
+    let bands = 0.5 + 0.5 * sin(p.x * 0.21 + p.z * 0.047 + sin(t * 0.27) * 1.6);
+    let shaft = bands * bands * bands * up * cam.zone_fx.w * 0.32;
+    let scatter = up * up * exp(-dist * 0.024);
+    let y = clamp(0.5 - dir.y * 0.5, 0.0, 1.0);
+    let fog = mix(cam.fog_color.rgb, cam.sky_fog_color.rgb, y * sqrt(y))
+        + cam.zone_fx.rgb * (1.0 - y) * (1.0 - y) * (1.0 - y) * 0.24;
+    let trans = exp(-dist * cam.sky_fog_color.w);
+    var out: LitVertex;
+    out.clip_pos = cam.view_proj * p;
+    out.uv = v.uv;
+    out.diffuse = mat.base_color.rgb * v.color * (diffuse + vec3<f32>(v.emissive * 1.6)) * trans;
+    out.fill = (rim + spec + vec3<f32>(0.3, 0.64, 0.88) * shaft * scatter) * trans + fog * (1.0 - trans);
+    out.water = vec4<f32>(p.xz * 0.055 + t * vec2<f32>(0.09, -0.075),
+        scatter * cam.fog_color.w * trans * 0.32, trans);
+    return out;
+}
+
+@fragment
+fn fs_mobile(in: LitVertex) -> @location(0) vec4<f32> {
+    let base = textureSample(base_tex, mat_sampler, in.uv).rgb;
+    let emission = textureSample(emissive_tex, mat_sampler, in.uv).rgb * mat.emissive_and_metal.rgb;
+    let wave = abs(fract(in.water.xy + 0.12 * sin(in.water.yx * 6.28)) - 0.5);
+    let ridge = max(0.0, 1.0 - 8.0 * abs(wave.x + wave.y - 0.5));
+    let c = base * in.diffuse + in.fill + emission * (in.water.w * 2.55)
+        + vec3<f32>(0.22, 0.66, 0.86) * ridge * ridge * in.water.z;
+    let film = clamp((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
+    // Fragment position.w is reciprocal clip w. End the fade before the
+    // 95 m clip plane, in exactly the same linear color as the clear.
+    let near = smoothstep(1.0 / 94.0, 1.0 / 58.0, in.clip_pos.w);
+    return vec4<f32>(mix(cam.fog_color.rgb, film, near), 1.0);
+}
+
 // Boost turbine halo rings: thin translucent concentric rings, feathered on both
 // edges (uv.x 0 inner .. 1 outer), faded per ring (uv.y), drawn additively.
 @fragment
