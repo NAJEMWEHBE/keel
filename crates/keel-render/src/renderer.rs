@@ -130,18 +130,82 @@ pub struct KeelSession {
     pub staff_status: String,
     /// Storage problems that did not stop the kiosk.
     pub storage_warnings: Vec<String>,
+    /// Set when lasting storage is unavailable so stocked/capped prizes stay off.
+    prizes_disabled_reason: Option<String>,
+    /// Per-tier slots used only when a caller opts in via `with_in_memory_prizes`.
+    in_memory_prizes: std::collections::HashMap<String, keel_core::PrizeSlot>,
     /// Wall clock (epoch ms) for ride timestamps and prize days.
     pub wall_clock_ms: fn() -> u64,
     storage: Option<SessionStorage>,
 }
 
+const NO_DATA_DIR_REASON: &str = "storage disabled: no data directory";
+const STAFF_PRIZES_RESTOCKED: &str = "PRIZES RESTOCKED";
+const STAFF_NOTHING_TO_RESTOCK: &str = "NOTHING TO RESTOCK";
+
+pub const STAFF_STATUS_MAX_CHARS: usize = 96;
+
+/// Clamps any single staff status line to [`STAFF_STATUS_MAX_CHARS`] characters
+/// (never bytes, so multi-byte UTF-8 and emoji never split or panic).
+pub fn clamp_staff_line(line: &str) -> String {
+    if line.chars().count() <= STAFF_STATUS_MAX_CHARS {
+        return line.to_string();
+    }
+    let keep = STAFF_STATUS_MAX_CHARS.saturating_sub(3);
+    format!("{}...", line.chars().take(keep).collect::<String>())
+}
+
+fn is_urgent_warning(w: &str) -> bool {
+    w.starts_with("ride not saved")
+        || w.starts_with("abandoned ride not saved")
+        || w.starts_with("storage disabled")
+}
+
+/// Formats staff warnings into one bounded line: empty when none, putting
+/// urgent warnings (`"ride not saved"`, `"abandoned ride not saved"`,
+/// `"storage disabled"`) first before a refused skin or other warnings, and
+/// appending `(+N MORE)` when several warnings exist.
+pub fn format_staff_warnings(warnings: &[String]) -> String {
+    if warnings.is_empty() {
+        return String::new();
+    }
+    let first_idx = warnings
+        .iter()
+        .position(|w| is_urgent_warning(w))
+        .unwrap_or(0);
+    let first = &warnings[first_idx];
+    let more = warnings.len() - 1;
+    let suffix = if more > 0 {
+        format!(" (+{more} MORE)")
+    } else {
+        String::new()
+    };
+    let budget = STAFF_STATUS_MAX_CHARS.saturating_sub(suffix.chars().count());
+    let head: String = if first.chars().count() > budget {
+        let keep = budget.saturating_sub(3);
+        format!("{}...", first.chars().take(keep).collect::<String>())
+    } else {
+        first.clone()
+    };
+    format!("{head}{suffix}")
+}
+
+fn build_in_memory_slots(skin: &SkinPack) -> std::collections::HashMap<String, keel_core::PrizeSlot> {
+    skin.prize_tiers_best_first()
+        .into_iter()
+        .filter(|t| t.stock > 0)
+        .map(|t| (t.id.clone(), keel_core::PrizeSlot::new(t.stock, t.has_cap, t.day_limit)))
+        .collect()
+}
+
 fn prize_slot_from_skin(skin: &SkinPack) -> (bool, keel_core::PrizeSlot) {
-    match skin.prize_tiers.first() {
+    match skin.prize_tiers_best_first().into_iter().find(|t| t.stock > 0) {
+        // Skin prize tiers always count physical stock so stock == 0 never awards.
         Some(tier) => (
-            tier.stock > 0,
+            true,
             keel_core::PrizeSlot::new(tier.stock, tier.has_cap, tier.day_limit),
         ),
-        None => (false, keel_core::PrizeSlot::new(0, false, 0)),
+        None => (!skin.prize_tiers.is_empty(), keel_core::PrizeSlot::new(0, false, 0)),
     }
 }
 
@@ -169,7 +233,7 @@ impl KeelSession {
             stocked,
             prize,
         );
-        Self {
+        let mut session = Self {
             skin,
             language,
             engine,
@@ -193,9 +257,60 @@ impl KeelSession {
             last_prize_tier: None,
             staff_status: String::new(),
             storage_warnings: Vec::new(),
+            prizes_disabled_reason: None,
+            in_memory_prizes: std::collections::HashMap::new(),
             wall_clock_ms: system_epoch_ms,
             storage: None,
+        };
+        if !session.skin.prize_tiers.is_empty() {
+            session.disable_prizes(NO_DATA_DIR_REASON.into());
         }
+        session
+    }
+
+    /// Explicitly enables in-memory prize awards (for tests and previews with
+    /// no database). Kiosk runs without lasting storage keep prizes disabled.
+    pub fn with_in_memory_prizes(mut self) -> Self {
+        self.prizes_disabled_reason = None;
+        self.storage_warnings.retain(|w| w != NO_DATA_DIR_REASON);
+        if self.staff_status == NO_DATA_DIR_REASON {
+            self.staff_status.clear();
+        }
+        self.in_memory_prizes = build_in_memory_slots(&self.skin);
+        self.sync_primary_in_memory_slot();
+        self
+    }
+
+    fn sync_primary_in_memory_slot(&mut self) {
+        if let Some(tier) = self
+            .skin
+            .prize_tiers_best_first()
+            .into_iter()
+            .find(|t| t.stock > 0)
+            && let Some(slot) = self.in_memory_prizes.get(&tier.id)
+        {
+            self.engine.stocked = true;
+            self.engine.prize = slot.clone();
+        } else {
+            self.engine.stocked = !self.skin.prize_tiers.is_empty();
+            self.engine.prize = keel_core::PrizeSlot::new(0, false, 0);
+        }
+    }
+
+    /// Disables prize awards when lasting storage is unavailable, records the
+    /// reason in `storage_warnings`, and displays it in `staff_status`.
+    pub fn disable_prizes(&mut self, reason: String) {
+        let clean = clamp_staff_line(&reason);
+        self.storage_warnings.retain(|w| w != NO_DATA_DIR_REASON);
+        crate::storage::push_warning_once(&mut self.storage_warnings, clean.clone());
+        self.staff_status = self.default_staff_status();
+        if self.staff_status.is_empty() {
+            self.staff_status = clean.clone();
+        }
+        self.prizes_disabled_reason = Some(clean);
+        self.in_memory_prizes.clear();
+        self.engine.stocked = true;
+        self.engine.prize = keel_core::PrizeSlot::new(0, true, 0);
     }
 
     /// A session persisted in `<data_dir>/keel.db`.
@@ -216,6 +331,9 @@ impl KeelSession {
         wall_clock_ms: fn() -> u64,
     ) -> Result<Self, String> {
         let mut session = Self::with_assets(skin, models_dir);
+        session.prizes_disabled_reason = None;
+        session.storage_warnings.retain(|w| w != NO_DATA_DIR_REASON);
+        session.staff_status.clear();
         session.wall_clock_ms = wall_clock_ms;
         let now = wall_clock_ms();
         let storage = SessionStorage::open(
@@ -226,8 +344,26 @@ impl KeelSession {
             &mut session.storage_warnings,
         )?;
         storage.load_into(&mut session.engine, &session.skin)?;
+        session.staff_status = session.default_staff_status();
         session.storage = Some(storage);
         Ok(session)
+    }
+
+    fn default_staff_status(&self) -> String {
+        if self.storage_warnings.iter().any(|w| is_urgent_warning(w)) {
+            return format_staff_warnings(&self.storage_warnings);
+        }
+        if let Some(reason) = &self.prizes_disabled_reason {
+            return clamp_staff_line(reason);
+        }
+        format_staff_warnings(&self.storage_warnings)
+    }
+
+    fn has_restockable_prizes(&self) -> bool {
+        self.skin
+            .prize_tiers_best_first()
+            .into_iter()
+            .any(|t| t.stock > 0)
     }
 
     pub fn has_storage(&self) -> bool {
@@ -274,16 +410,22 @@ impl KeelSession {
                 BUTTON_STAFF_MENU => self.staff_menu_open = false,
                 BUTTON_LANG_TOGGLE => self.language = self.language.toggle(),
                 BUTTON_OK_BOOST => {
-                    self.staff_status = match self.export_staff_reports() {
+                    let msg = match self.export_staff_reports() {
                         Ok(paths) => format!("EXPORTED {}", file_name(&paths.summary_json)),
-                        Err(e) => format!("EXPORT FAILED: {e}"),
+                        Err(e) => crate::storage::staff_error_label("EXPORT FAILED", e),
                     };
+                    self.staff_status = clamp_staff_line(&msg);
                 }
                 BUTTON_LEFT => {
-                    self.staff_status = match self.staff_restock_prizes() {
-                        Ok(()) => "PRIZES RESTOCKED".into(),
-                        Err(e) => format!("RESTOCK FAILED: {e}"),
+                    let msg = match self.staff_restock_prizes() {
+                        Ok(()) if self.has_restockable_prizes() => STAFF_PRIZES_RESTOCKED.into(),
+                        Ok(()) => STAFF_NOTHING_TO_RESTOCK.into(),
+                        Err(e) if self.prizes_disabled_reason.is_some() => {
+                            format!("RESTOCK FAILED: {e}")
+                        }
+                        Err(e) => crate::storage::staff_error_label("RESTOCK FAILED", e),
                     };
+                    self.staff_status = clamp_staff_line(&msg);
                 }
                 BUTTON_RIGHT => {
                     let name = format!(
@@ -291,10 +433,11 @@ impl KeelSession {
                         self.skin.title_en,
                         utc_day_key((self.wall_clock_ms)())
                     );
-                    self.staff_status = match self.staff_new_event(&name) {
+                    let msg = match self.staff_new_event(&name) {
                         Ok(()) => "NEW EVENT STARTED".into(),
-                        Err(e) => format!("NEW EVENT FAILED: {e}"),
+                        Err(e) => crate::storage::staff_error_label("NEW EVENT FAILED", e),
                     };
+                    self.staff_status = clamp_staff_line(&msg);
                 }
                 _ => {}
             }
@@ -323,7 +466,7 @@ impl KeelSession {
             }
             BUTTON_STAFF_MENU => {
                 self.staff_menu_open = true;
-                self.staff_status.clear();
+                self.staff_status = self.default_staff_status();
             }
             BUTTON_LEFT | BUTTON_RIGHT if self.engine.state == RideState::Attract => {
                 self.language = self.language.toggle();
@@ -411,12 +554,18 @@ impl KeelSession {
         self.last_prize_tier = None;
         let elapsed_ms = self.engine.elapsed_ms;
         let Some(storage) = self.storage.as_mut() else {
-            if let Some(tier) = self.skin.prize_tiers.first()
-                && (self.engine.stocked || self.engine.prize.has_cap)
-                && elapsed_ms <= tier.max_time_ms
-                && self.engine.try_award_prize()
-            {
-                self.last_prize_tier = Some(tier.id.clone());
+            if self.prizes_disabled_reason.is_none() {
+                let slots = &mut self.in_memory_prizes;
+                match crate::storage::award_best_tier(&self.skin, elapsed_ms, |cfg| {
+                    Ok(slots.get_mut(&cfg.id).is_some_and(|s| s.try_award(true)))
+                }) {
+                    Ok(tier) => self.last_prize_tier = tier,
+                    Err(e) => crate::storage::push_warning_once(
+                        &mut self.storage_warnings,
+                        crate::storage::staff_error_label("prize award failed", e),
+                    ),
+                }
+                self.sync_primary_in_memory_slot();
             }
             return;
         };
@@ -433,7 +582,11 @@ impl KeelSession {
             Ok(id) => id,
             Err(e) => {
                 // Never award a prize for a ride the database did not keep.
-                self.storage_warnings.push(format!("ride not saved: {e}"));
+                crate::storage::push_warning_once(
+                    &mut self.storage_warnings,
+                    crate::storage::staff_error_label("ride not saved", e),
+                );
+                self.staff_status = self.default_staff_status();
                 return;
             }
         };
@@ -441,18 +594,28 @@ impl KeelSession {
         storage.roll_day(&self.skin, now, &mut self.storage_warnings);
         match storage.award(&self.skin, ride_id, elapsed_ms, now) {
             Ok(tier) => self.last_prize_tier = tier,
-            Err(e) => self.storage_warnings.push(format!("prize award failed: {e}")),
+            Err(e) => crate::storage::push_warning_once(
+                &mut self.storage_warnings,
+                crate::storage::staff_error_label("prize award failed", e),
+            ),
         }
         if let Err(e) = storage.load_prize(&mut self.engine, &self.skin) {
-            self.storage_warnings.push(format!("prize reload failed: {e}"));
+            crate::storage::push_warning_once(
+                &mut self.storage_warnings,
+                crate::storage::staff_error_label("prize reload failed", e),
+            );
         }
         match storage.leaderboard() {
             Ok(board) => {
                 self.engine.leaderboard = board;
                 self.engine.last_finish_rank = self.engine.rank_of(player_id, elapsed_ms);
             }
-            Err(e) => self.storage_warnings.push(format!("leaderboard reload failed: {e}")),
+            Err(e) => crate::storage::push_warning_once(
+                &mut self.storage_warnings,
+                crate::storage::staff_error_label("leaderboard reload failed", e),
+            ),
         }
+        self.clear_save_warnings();
     }
 
     fn on_ride_abandoned(&mut self, player_id: u64) {
@@ -469,9 +632,24 @@ impl KeelSession {
             keel_db::RideOutcome::Abandoned,
             now,
         ) {
-            Ok(id) => self.last_ride_id = Some(id),
-            Err(e) => self.storage_warnings.push(format!("abandoned ride not saved: {e}")),
+            Ok(id) => {
+                self.last_ride_id = Some(id);
+                self.clear_save_warnings();
+            }
+            Err(e) => {
+                crate::storage::push_warning_once(
+                    &mut self.storage_warnings,
+                    crate::storage::staff_error_label("abandoned ride not saved", e),
+                );
+                self.staff_status = self.default_staff_status();
+            }
         }
+    }
+
+    fn clear_save_warnings(&mut self) {
+        self.storage_warnings
+            .retain(|w| !w.starts_with("ride not saved") && !w.starts_with("abandoned ride not saved"));
+        self.staff_status = self.default_staff_status();
     }
 
     /// Staff: writes the active event's rides CSV and summary JSON into
@@ -486,6 +664,12 @@ impl KeelSession {
     /// Staff: refills every prize tier to its start stock (journalled when
     /// persisted). Today's wins are kept.
     pub fn staff_restock_prizes(&mut self) -> Result<(), String> {
+        if let Some(reason) = &self.prizes_disabled_reason {
+            return Err(format!("prizes disabled: {reason}"));
+        }
+        if !self.has_restockable_prizes() {
+            return Ok(());
+        }
         match self.storage.as_mut() {
             Some(storage) => {
                 let now = (self.wall_clock_ms)();
@@ -493,7 +677,11 @@ impl KeelSession {
                 storage.load_prize(&mut self.engine, &self.skin)
             }
             None => {
+                for slot in self.in_memory_prizes.values_mut() {
+                    slot.refill_stock();
+                }
                 self.engine.refill_stock();
+                self.sync_primary_in_memory_slot();
                 Ok(())
             }
         }
@@ -513,8 +701,14 @@ impl KeelSession {
             )?;
             self.engine.new_event();
             storage.load_into(&mut self.engine, &self.skin)?;
+        } else if self.prizes_disabled_reason.is_some() {
+            self.engine.new_event();
+            self.in_memory_prizes.clear();
+            self.engine.stocked = true;
+            self.engine.prize = keel_core::PrizeSlot::new(0, true, 0);
         } else {
             self.engine.new_event();
+            self.in_memory_prizes = build_in_memory_slots(&self.skin);
             let (stocked, prize) = prize_slot_from_skin(&self.skin);
             self.engine.stocked = stocked;
             self.engine.prize = prize;
@@ -1431,7 +1625,7 @@ fn build_hud_snapshot(session: &KeelSession, width: u32, height: u32) -> HudSnap
         staff_open: session.staff_menu_open,
         rides_count: session.engine.completed_rides,
         prize_left: session.engine.prize.left_for_slot(session.engine.stocked),
-        staff_status: session.staff_status.clone(),
+        staff_status: clamp_staff_line(&session.staff_status),
     }
 }
 
@@ -1808,7 +2002,7 @@ mod tests {
             has_cap: true,
             day_limit: 3,
         });
-        let mut session = KeelSession::new(skin);
+        let mut session = KeelSession::new(skin).with_in_memory_prizes();
         session.engine.track_length_mm = 40_000;
         session.autopedal_rpm_x10 = 600;
         session.engine.start(true);
@@ -1837,7 +2031,7 @@ mod tests {
             has_cap: true,
             day_limit: 3,
         });
-        let mut session = KeelSession::new(skin);
+        let mut session = KeelSession::new(skin).with_in_memory_prizes();
         session.engine.track_length_mm = 40_000;
         session.autopedal_rpm_x10 = 1_100;
         session.engine.start(true);
@@ -2107,7 +2301,7 @@ mod tests {
 
     #[test]
     fn staff_actions_without_storage_stay_in_memory() {
-        let mut session = KeelSession::new(prize_skin(3, true, 3, 60_000));
+        let mut session = KeelSession::new(prize_skin(3, true, 3, 60_000)).with_in_memory_prizes();
         assert!(!session.has_storage());
         assert!(session.export_staff_reports().is_err());
         assert!(session.engine.try_award_prize());

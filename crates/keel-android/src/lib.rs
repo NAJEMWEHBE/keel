@@ -165,7 +165,13 @@ pub struct AndroidAppHandle {
 
 impl AndroidAppHandle {
     pub fn new(width: u32, height: u32, skin_json: Option<&str>) -> Self {
-        Self::from_session(width, height, KeelSession::new(parse_skin(skin_json)))
+        let (skin, skin_warning) = parse_skin_with_warning(skin_json);
+        let mut session = KeelSession::new(skin);
+        if let Some(warning) = skin_warning {
+            eprintln!("{warning}");
+            session.disable_prizes(warning);
+        }
+        Self::from_session(width, height, session)
     }
 
     /// A kiosk handle persisted in `<files_dir>/keel.db`, with the sculpted
@@ -179,15 +185,41 @@ impl AndroidAppHandle {
         files_dir: &Path,
         models_dir: Option<&Path>,
     ) -> Self {
-        let skin = parse_skin(skin_json);
-        let session = match KeelSession::with_storage(skin.clone(), models_dir, files_dir) {
-            Ok(session) => session,
-            Err(e) => {
+        Self::with_storage_opt(width, height, skin_json, Some(files_dir), models_dir)
+    }
+
+    /// Like [`Self::with_storage`], also handling a missing/empty `files_dir`
+    /// by running without lasting storage and keeping prizes disabled.
+    pub fn with_storage_opt(
+        width: u32,
+        height: u32,
+        skin_json: Option<&str>,
+        files_dir: Option<&Path>,
+        models_dir: Option<&Path>,
+    ) -> Self {
+        let (skin, skin_warning) = parse_skin_with_warning(skin_json);
+        let mut session = match files_dir {
+            Some(dir) => match KeelSession::with_storage(skin.clone(), models_dir, dir) {
+                Ok(session) => session,
+                Err(e) => {
+                    let mut session = KeelSession::with_assets(skin, models_dir);
+                    session.disable_prizes(keel_render::storage::staff_error_label(
+                        "storage disabled",
+                        e,
+                    ));
+                    session
+                }
+            },
+            None => {
                 let mut session = KeelSession::with_assets(skin, models_dir);
-                session.storage_warnings.push(format!("storage disabled: {e}"));
+                session.disable_prizes("storage disabled: no files directory".into());
                 session
             }
         };
+        if let Some(warning) = skin_warning {
+            eprintln!("{warning}");
+            session.disable_prizes(warning);
+        }
         Self::from_session(width, height, session)
     }
 
@@ -209,10 +241,21 @@ impl AndroidAppHandle {
     }
 }
 
-fn parse_skin(skin_json: Option<&str>) -> SkinPack {
-    skin_json
-        .and_then(|s| SkinPack::from_json_str(s).ok())
-        .unwrap_or_default()
+/// Parses a skin JSON string, falling back to the default skin on error so
+/// the screen never goes blank. Returns only a safe field-and-rule refusal
+/// reason for staff (never skin values), while callers log the full error.
+pub fn parse_skin_with_warning(skin_json: Option<&str>) -> (SkinPack, Option<String>) {
+    match skin_json {
+        None => (SkinPack::default(), None),
+        Some(raw) => match SkinPack::from_json_str(raw) {
+            Ok(skin) => (skin, None),
+            Err(e) => {
+                eprintln!("SKIN REFUSED: {e}");
+                let reason = keel_core::skin::skin_refusal_reason(raw, &e);
+                (SkinPack::default(), Some(format!("SKIN REFUSED: {reason}")))
+            }
+        },
+    }
 }
 
 fn read_jstring(env: &mut JNIEnv, value: &JString) -> Option<String> {
@@ -265,20 +308,13 @@ pub extern "system" fn Java_dev_keel_android_KeelNative_nativeCreateWithStorage(
     let files = read_jstring(&mut env, &files_dir).filter(|d| !d.is_empty());
     let models = read_jstring(&mut env, &models_dir).filter(|d| !d.is_empty());
     let (w, h) = (width.max(1) as u32, height.max(1) as u32);
-    let handle = match files {
-        Some(files) => AndroidAppHandle::with_storage(
-            w,
-            h,
-            skin.as_deref(),
-            Path::new(&files),
-            models.as_deref().map(Path::new),
-        ),
-        None => AndroidAppHandle::from_session(
-            w,
-            h,
-            KeelSession::with_assets(parse_skin(skin.as_deref()), models.as_deref().map(Path::new)),
-        ),
-    };
+    let handle = AndroidAppHandle::with_storage_opt(
+        w,
+        h,
+        skin.as_deref(),
+        files.as_deref().map(Path::new),
+        models.as_deref().map(Path::new),
+    );
     Box::into_raw(Box::new(Mutex::new(handle))) as jlong
 }
 

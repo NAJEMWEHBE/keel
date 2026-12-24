@@ -63,7 +63,7 @@ fn prize_max_time_limit_property() {
             has_cap: true,
             day_limit: 5,
         });
-        let mut session = KeelSession::new(skin);
+        let mut session = KeelSession::new(skin).with_in_memory_prizes();
         session.engine.track_length_mm = track_mm;
         session.autopedal_rpm_x10 = rpm_x10;
         session.engine.start(true);
