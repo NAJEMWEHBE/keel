@@ -435,6 +435,9 @@ impl RideEngine {
     }
 
     pub fn progress_fraction(&self) -> f32 {
+        if self.track_length_mm == 0 {
+            return 0.0;
+        }
         (self.distance_mm as f32 / self.track_length_mm as f32).clamp(0.0, 1.0)
     }
 
