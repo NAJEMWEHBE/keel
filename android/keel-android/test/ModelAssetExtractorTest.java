@@ -65,6 +65,25 @@ public class ModelAssetExtractorTest {
             check(!ModelAssetExtractor.isModelName(".hidden.glb") && !ModelAssetExtractor.isModelName("skin.json"));
             check(ModelAssetExtractor.isModelName("scene.json") && !ModelAssetExtractor.isModelName("a/scene.json"));
 
+            // The data and pictures a model keeps in files beside it travel with it.
+            FakeAssets sides = new FakeAssets();
+            String[] besideModel = {"rock.glb", "rock(a).bin", "Stone.PNG", "moss.jpg", "sand.jpeg", "scene.json"};
+            for (String name : besideModel) sides.files.put("models/" + name, bytes(5_000, name.length()));
+            sides.files.put("models/notes.txt", bytes(10, 1));
+            sides.files.put("models/other.json", bytes(10, 1));
+            sides.files.put("models/.hidden.png", bytes(10, 1));
+            sides.files.put("models/..up.bin", bytes(10, 1));
+            File sideOut = new File(root, "sides");
+            ModelAssetExtractor.Result s = ModelAssetExtractor.extract(sides, "models", sideOut, "apk-1");
+            check(s.copied.size() == besideModel.length && s.failed.isEmpty());
+            for (String name : besideModel) check(sameFile(new File(sideOut, name), bytes(5_000, name.length())));
+            check(!new File(sideOut, "notes.txt").exists() && !new File(sideOut, ".hidden.png").exists());
+            check(ModelAssetExtractor.extract(sides, "models", sideOut, "apk-1").copied.isEmpty());
+            // One that is gone from the next APK goes from the disk too.
+            sides.files.remove("models/Stone.PNG");
+            s = ModelAssetExtractor.extract(sides, "models", sideOut, "apk-2");
+            check(s.removed.equals(Arrays.asList("Stone.PNG")) && !new File(sideOut, "Stone.PNG").exists());
+
             FakeAssets assets = new FakeAssets();
             byte[] surface = bytes(200_000, 1);
             byte[] kelp = bytes(70_001, 2);

@@ -26,7 +26,8 @@ notification setup is remembered. Staff can call KeelActivity.forgetPairedSensor
 to clear that selection. Hold both direction keys for five seconds or tap the
 upper-left 64 dp square five times in three seconds to send the staff menu action.
 
-A `scene.json` and the models it names go in `assets/models/`. Without a scene
+A `scene.json` and the models it names go in `assets/models/`, next to any
+`.bin`, `.png`, `.jpg` or `.jpeg` file those models ask for. Without a scene
 file, sculpted zone models go in `assets/models/*.glb` (for example `sub.glb`,
 `rotors.glb` and the five zone files). On start-up KeelActivity copies them to
 `<filesDir>/models` on a background thread (skipping files already copied by the

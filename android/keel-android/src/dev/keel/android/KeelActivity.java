@@ -126,7 +126,7 @@ public final class KeelActivity extends Activity implements SurfaceHolder.Callba
     }
 
     /**
-     * Off the UI thread: copies assets/models/*.glb into filesDir/models, then
+     * Off the UI thread: copies the files of assets/models/ into filesDir/models, then
      * creates the native app (SQLite + zone GLB loading). The handle is handed
      * to the UI thread, which only attaches the surface. The size is a first
      * guess; nativeSetSurface sets the real one on attach.

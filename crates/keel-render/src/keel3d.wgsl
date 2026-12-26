@@ -56,6 +56,7 @@ struct VertexOut {
     @location(3) uv: vec2<f32>,
     @location(4) color: vec3<f32>,
     @location(5) emissive: f32,
+    @location(6) @interpolate(flat) scale: f32, // of the placed model
 };
 
 fn caustic_wave(p: vec2<f32>, t: f32) -> f32 {
@@ -73,8 +74,9 @@ fn haze_metres(dist: f32) -> f32 {
 
 // Fine stone grain for surfaces larger than their texture can cover. Its mips
 // settle on mid grey, so it fades out with distance instead of shimmering.
-fn grain(uv: vec2<f32>) -> f32 {
-    let tiles = mat.roughness_and_flags.w;
+// A model placed at twice its size needs twice the tiles.
+fn grain(uv: vec2<f32>, scale: f32) -> f32 {
+    let tiles = mat.roughness_and_flags.w * scale;
     return 1.0 + (textureSample(grain_tex, mat_sampler, uv * tiles).r - 0.5) * 1.1 * min(tiles, 1.0);
 }
 
@@ -93,6 +95,7 @@ fn vs_main(v: VertexIn, inst: InstanceIn) -> VertexOut {
     out.uv = v.uv;
     out.color = v.color;
     out.emissive = v.emissive;
+    out.scale = length(inst.m2.xyz);
     return out;
 }
 
@@ -158,7 +161,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         emissive_rgb = emissive_rgb + em_sample * mat.emissive_and_metal.rgb * 2.55;
     }
 
-    let lit = (diffuse + specular + rim + caustics + shafts) * grain(in.uv) + emissive_rgb;
+    let lit = (diffuse + specular + rim + caustics + shafts) * grain(in.uv, in.scale) + emissive_rgb;
 
     // Deep cathedral volumetric depth fog (moody navy-teal, never milky)
     let view_y = clamp(-view_dir.y * 0.5 + 0.5, 0.0, 1.0);
@@ -183,6 +186,7 @@ struct LitVertex {
     @location(1) diffuse: vec3<f32>,
     @location(2) fill: vec3<f32>,
     @location(3) water: vec4<f32>,
+    @location(4) @interpolate(flat) scale: f32,
 };
 
 @vertex
@@ -221,6 +225,7 @@ fn vs_mobile(v: VertexIn, inst: InstanceIn) -> LitVertex {
     out.fill = (rim + spec + vec3<f32>(0.3, 0.64, 0.88) * shaft * scatter) * trans + fog * (1.0 - trans);
     out.water = vec4<f32>(p.xz * 0.055 + t * vec2<f32>(0.09, -0.075),
         scatter * cam.fog_color.w * trans * 0.32, trans);
+    out.scale = length(inst.m2.xyz);
     return out;
 }
 
@@ -232,7 +237,7 @@ fn fs_mobile(in: LitVertex) -> @location(0) vec4<f32> {
     let ridge = max(0.0, 1.0 - 8.0 * abs(wave.x + wave.y - 0.5));
     // Grain shapes the light on the surface, and fades with it into the haze.
     let c = (base * in.diffuse + in.fill + vec3<f32>(0.22, 0.66, 0.86) * ridge * ridge * in.water.z)
-        * mix(1.0, grain(in.uv), in.water.w) + emission * (in.water.w * 2.55);
+        * mix(1.0, grain(in.uv, in.scale), in.water.w) + emission * (in.water.w * 2.55);
     let film = clamp((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
     // Fragment position.w is reciprocal clip w. End the fade before the
     // 95 m clip plane, in exactly the same linear color as the clear.

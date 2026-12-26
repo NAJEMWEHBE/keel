@@ -194,7 +194,7 @@ pub fn run_desktop(cfg: DesktopConfig) -> Result<(), String> {
         Some(dir) => KeelSession::with_storage(cfg.skin.clone(), cfg.models_dir.as_deref(), dir)?,
         None => KeelSession::with_assets(cfg.skin.clone(), cfg.models_dir.as_deref()),
     };
-    if let Some(problem) = session.world.problem.take() {
+    if let Some(problem) = session.world.problem.take_if(|p| p.starts_with("scene.json: ")) {
         return Err(problem);
     }
     session.autopedal_rpm_x10 = cfg.autopedal_rpm_x10;

@@ -1,6 +1,7 @@
 pub mod brain;
 pub mod csc;
 pub mod mesh;
+mod model_check;
 pub mod oracle;
 pub mod scene;
 pub mod skin;

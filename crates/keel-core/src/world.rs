@@ -49,7 +49,9 @@ pub struct ZoneSlot {
 pub struct WorldScene {
     /// The course, colours and light this world was built from.
     pub scene: Scene,
-    /// Why the folder's own scene file was not used, if it was refused.
+    /// Why files in the folder were not used, one reason per line. A refused
+    /// scene file comes first and starts with `scene.json: `. Each other line
+    /// names a model that something built in, or a stand-in, replaced.
     pub problem: Option<String>,
     pub track: SplineTrack,
     pub meshes: Vec<PbrPrimitiveMesh>,
@@ -70,19 +72,8 @@ pub fn zone_for_progress(progress: f32) -> usize {
     ((p * n as f32).floor() as usize).min(n - 1)
 }
 
-fn load_hero_sub(skin: &SkinPack, models_dir: Option<&Path>, meshes: &mut Vec<PbrPrimitiveMesh>) -> Vec<usize> {
-    let mut ids = Vec::new();
-    if let Some(dir) = models_dir {
-        let sub_path = dir.join("sub.glb");
-        if sub_path.exists()
-            && let Ok(prims) = MeshData::load_gltf_pbr(&sub_path)
-        {
-            for p in prims {
-                ids.push(meshes.len());
-                meshes.push(p);
-            }
-        }
-    }
+fn load_hero_sub(skin: &SkinPack, shelf: &mut ModelShelf, meshes: &mut Vec<PbrPrimitiveMesh>) -> Vec<usize> {
+    let mut ids = shelf.load_if_there("sub.glb", meshes);
     if ids.is_empty() {
         ids.push(meshes.len());
         meshes.push(PbrPrimitiveMesh {
@@ -109,16 +100,9 @@ fn push_rotor_prims(prims: Vec<PbrPrimitiveMesh>, meshes: &mut Vec<PbrPrimitiveM
     }
 }
 
-fn load_rotors(skin: &SkinPack, models_dir: Option<&Path>, meshes: &mut Vec<PbrPrimitiveMesh>) -> Vec<RotorMeshRef> {
-    let mut rotors = Vec::new();
-    if let Some(dir) = models_dir {
-        let rot_path = dir.join("rotors.glb");
-        if rot_path.exists()
-            && let Ok(prims) = MeshData::load_gltf_pbr(&rot_path)
-        {
-            push_rotor_prims(prims, meshes, &mut rotors);
-        }
-    }
+fn load_rotors(skin: &SkinPack, shelf: &mut ModelShelf, meshes: &mut Vec<PbrPrimitiveMesh>) -> Vec<RotorMeshRef> {
+    let ids = shelf.load_if_there("rotors.glb", meshes);
+    let mut rotors: Vec<_> = ids.into_iter().map(|id| rotor_ref(id, &meshes[id].mesh)).collect();
     if rotors.is_empty() {
         let id = meshes.len();
         meshes.push(PbrPrimitiveMesh {
@@ -153,13 +137,24 @@ fn push_plume(skin: &SkinPack, meshes: &mut Vec<PbrPrimitiveMesh>) -> usize {
     id
 }
 
+/// A reason that fits on one line, whatever a file put into it.
+fn one_line(reason: String) -> String {
+    reason.replace(|c: char| c.is_control(), " ")
+}
+
 /// Loads each `.glb` once and remembers where its meshes went.
 struct ModelShelf<'a> {
     dir: Option<&'a Path>,
     loaded: HashMap<String, Result<Vec<usize>, String>>,
+    /// Why models that are in the folder were left out.
+    refused: Vec<String>,
 }
 
 impl ModelShelf<'_> {
+    fn has(&self, file: &str) -> bool {
+        self.dir.is_some_and(|dir| dir.join(file).exists())
+    }
+
     fn load(&mut self, file: &str, meshes: &mut Vec<PbrPrimitiveMesh>) -> Result<Vec<usize>, String> {
         if let Some(known) = self.loaded.get(file) {
             return known.clone();
@@ -168,7 +163,7 @@ impl ModelShelf<'_> {
             Some(dir) => MeshData::load_gltf_pbr(&dir.join(file)),
             None => Err("no models folder".into()),
         };
-        let ids = prims.map_err(|e| format!("{file}: {e}")).and_then(|prims| {
+        let ids = prims.map_err(|e| one_line(format!("{file}: {e}"))).and_then(|prims| {
             if prims.is_empty() {
                 return Err(format!("{file}: no meshes inside"));
             }
@@ -176,8 +171,18 @@ impl ModelShelf<'_> {
             meshes.extend(prims);
             Ok((start..meshes.len()).collect())
         });
+        if let Err(reason) = &ids
+            && self.has(file)
+        {
+            self.refused.push(reason.clone());
+        }
         self.loaded.insert(file.to_string(), ids.clone());
         ids
+    }
+
+    /// The meshes of a model the folder may do without.
+    fn load_if_there(&mut self, file: &str, meshes: &mut Vec<PbrPrimitiveMesh>) -> Vec<usize> {
+        if self.has(file) { self.load(file, meshes).unwrap_or_default() } else { Vec::new() }
     }
 }
 
@@ -192,7 +197,11 @@ impl WorldScene {
         });
         match own {
             Some(Ok(world)) => world,
-            Some(Err(e)) => Self { problem: Some(format!("{SCENE_FILE}: {e}")), ..Self::build_ocean(skin, models_dir) },
+            Some(Err(e)) => {
+                let ocean = Self::build_ocean(skin, models_dir);
+                let reasons: Vec<_> = [one_line(format!("{SCENE_FILE}: {e}"))].into_iter().chain(ocean.problem).collect();
+                Self { problem: Some(reasons.join("\n")), ..ocean }
+            }
             None => Self::build_ocean(skin, models_dir),
         }
     }
@@ -221,10 +230,10 @@ impl WorldScene {
     /// `strict` refuses a missing model. Otherwise rock fills the gap.
     fn build(skin: &SkinPack, scene: Scene, models_dir: Option<&Path>, strict: bool) -> Result<Self, String> {
         let mut meshes: Vec<PbrPrimitiveMesh> = Vec::new();
-        let mut shelf = ModelShelf { dir: models_dir, loaded: HashMap::new() };
+        let mut shelf = ModelShelf { dir: models_dir, loaded: HashMap::new(), refused: Vec::new() };
         let sub_mesh_ids = match &scene.hero {
             Some(file) => shelf.load(file, &mut meshes)?,
-            None => load_hero_sub(skin, models_dir, &mut meshes),
+            None => load_hero_sub(skin, &mut shelf, &mut meshes),
         };
         let rotor_meshes = match &scene.rotors {
             Some(file) => {
@@ -233,13 +242,14 @@ impl WorldScene {
             }
             // The built-in propeller belongs to the built-in submarine.
             None if scene.hero.is_some() => Vec::new(),
-            None => load_rotors(skin, models_dir, &mut meshes),
+            None => load_rotors(skin, &mut shelf, &mut meshes),
         };
         let plume_mesh_id = push_plume(skin, &mut meshes);
 
         let mut zones = Vec::with_capacity(scene.models.len());
         let mut static_instances = Vec::new();
         let mut rock = None;
+        let mut missing_files = Vec::new();
         for (index, placed) in scene.models.iter().enumerate() {
             let own = shelf.load(&placed.file, &mut meshes).map(|ids| (placed.file.clone(), ids));
             let found = own.or_else(|missing| match &scene.stand_in {
@@ -250,6 +260,9 @@ impl WorldScene {
                 Ok(found) => found,
                 Err(missing) if strict => return Err(missing),
                 Err(_) => {
+                    if !shelf.has(&placed.file) {
+                        missing_files.push(format!("{}: missing, so rock takes its place", placed.file));
+                    }
                     let id = *rock.get_or_insert_with(|| {
                         meshes.push(PbrPrimitiveMesh {
                             mesh: build_enclosed_canyon_mesh(&zone_segment_track(), 10),
@@ -275,6 +288,8 @@ impl WorldScene {
         if !strict && zones.iter().all(|z| z.source == PROCEDURAL_ZONE) {
             track = SplineTrack::default_dive_track();
             zones.clear();
+            // Without any zone model the canyon is the world that was asked for.
+            missing_files.clear();
             static_instances = vec![SceneInstance { mesh_id: meshes.len(), model: Mat4::IDENTITY }];
             meshes.push(PbrPrimitiveMesh {
                 mesh: build_enclosed_canyon_mesh(&track, 80),
@@ -282,9 +297,10 @@ impl WorldScene {
             });
         }
 
+        let reasons = [shelf.refused, missing_files].concat();
         Ok(Self {
             scene,
-            problem: None,
+            problem: (!reasons.is_empty()).then(|| reasons.join("\n")),
             track,
             meshes,
             static_instances,

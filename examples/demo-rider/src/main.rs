@@ -61,7 +61,7 @@ fn main() -> Result<(), String> {
 
     if let Some(out) = shot_out {
         let mut session = KeelSession::with_assets(skin, models_dir.as_deref());
-        if let Some(problem) = session.world.problem.take() {
+        if let Some(problem) = session.world.problem.take_if(|p| p.starts_with("scene.json: ")) {
             return Err(problem);
         }
         session.autopedal_rpm_x10 = autopedal_rpm_x10.max(900);

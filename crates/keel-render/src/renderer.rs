@@ -60,11 +60,19 @@ struct GpuMesh {
     index_count: u32,
     material_bg: wgpu::BindGroup,
     static_instances: Option<(wgpu::Buffer, u32)>,
-    sections: Vec<Section>,
-    models: Vec<Mat4>,
+    copies: Vec<PlacedCopy>,
 }
 
+/// One place a mesh stands, split along its length so the kiosk can skip the
+/// parts its camera does not see.
+struct PlacedCopy {
+    model: Mat4,
+    sections: Vec<Section>,
+}
+
+#[derive(Clone)]
 struct Section {
+    bin: i32,
     indices: std::ops::Range<u32>,
     lo: Vec3,
     hi: Vec3,
@@ -79,26 +87,70 @@ fn visible(m: Mat4, lo: Vec3, hi: Vec3) -> bool {
     })
 }
 
+/// Length of a section in the world, in meters.
+const SECTION_METRES: f32 = 12.0;
+
+/// How much a placed model is enlarged along its own z axis.
+fn scale_of(model: &Mat4) -> f32 {
+    let scale = model.z_axis.truncate().length();
+    if scale.is_finite() && scale > 0.0 { scale } else { 1.0 }
+}
+
+/// Cuts a mesh into sections for its largest copy. All copies share the sorted
+/// indices, and a smaller copy joins neighbours until its sections are as long.
+fn place_copies(vertices: &[Vertex], indices: &[u32], models: &[Mat4]) -> (Vec<u32>, Vec<PlacedCopy>) {
+    let largest = models.iter().map(scale_of).fold(0.0, f32::max);
+    if largest == 0.0 {
+        return (Vec::new(), Vec::new());
+    }
+    let (sorted, sections) = section_indices(vertices, indices, largest);
+    let copies = models.iter().map(|model| {
+        let share = f64::from(scale_of(model)) / f64::from(largest);
+        let mut joined: Vec<Section> = Vec::new();
+        for section in &sections {
+            let bin = (f64::from(section.bin) * share).floor() as i32;
+            match joined.last_mut().filter(|last| last.bin == bin) {
+                Some(last) => {
+                    last.indices.end = section.indices.end;
+                    last.lo = last.lo.min(section.lo);
+                    last.hi = last.hi.max(section.hi);
+                }
+                None => joined.push(Section { bin, ..section.clone() }),
+            }
+        }
+        PlacedCopy { model: *model, sections: joined }
+    });
+    (sorted, copies.collect())
+}
+
+/// What the kiosk draws of a mesh: the copy and the indices of each visible section.
+fn visible_sections(copies: &[PlacedCopy], view_proj: Mat4) -> impl Iterator<Item = (u32, std::ops::Range<u32>)> + '_ {
+    copies.iter().enumerate().flat_map(move |(i, copy)| {
+        let mvp = view_proj * copy.model;
+        copy.sections.iter().filter(move |s| visible(mvp, s.lo, s.hi)).map(move |s| (i as u32, s.indices.clone()))
+    })
+}
+
 // Sort once along the dive axis. Bounds include all three vertices even
 // when a triangle straddles a section or crosses the camera position.
-fn section_indices(vertices: &[Vertex], indices: &[u32]) -> (Vec<u32>, Vec<Section>) {
+fn section_indices(vertices: &[Vertex], indices: &[u32], scale: f32) -> (Vec<u32>, Vec<Section>) {
     let mut bins = std::collections::BTreeMap::<i32, Vec<u32>>::new();
     for tri in indices.as_chunks::<3>().0 {
         let z = tri.iter().map(|&i| vertices[i as usize].position[2]).sum::<f32>() / 3.0;
-        bins.entry((z / 12.0).floor() as i32).or_default().extend_from_slice(tri);
+        bins.entry((z * scale / SECTION_METRES).floor() as i32).or_default().extend_from_slice(tri);
     }
     let mut sorted = Vec::with_capacity(indices.len());
     let mut sections = Vec::new();
-    for bin in bins.into_values() {
+    for (bin, corners) in bins {
         let start = sorted.len() as u32;
         let (mut lo, mut hi) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
-        for i in bin {
+        for i in corners {
             let p = Vec3::from_array(vertices[i as usize].position);
             lo = lo.min(p);
             hi = hi.max(p);
             sorted.push(i);
         }
-        sections.push(Section { indices: start..sorted.len() as u32, lo, hi });
+        sections.push(Section { bin, indices: start..sorted.len() as u32, lo, hi });
     }
     (sorted, sections)
 }
@@ -193,6 +245,53 @@ pub fn format_staff_warnings(warnings: &[String]) -> String {
     format!("{head}{suffix}")
 }
 
+/// Lines one warning may take in the staff menu, and all of them together.
+const STAFF_WARNING_LINES: usize = 4;
+const STAFF_MENU_LINES: usize = 40;
+
+/// Splits a warning into staff lines at its spaces.
+fn wrap_staff_line(warning: &str) -> Vec<String> {
+    let mut lines = vec![String::new()];
+    let mut rest = warning;
+    while !rest.is_empty() {
+        // A word longer than a whole line is cut.
+        let fits = rest.char_indices().nth(STAFF_STATUS_MAX_CHARS).map_or(rest.len(), |(at, _)| at);
+        let end = if fits == rest.len() || rest[fits..].starts_with(' ') {
+            fits
+        } else {
+            rest[..fits].rfind(' ').filter(|&at| at > 0).unwrap_or(fits)
+        };
+        if lines.len() == STAFF_WARNING_LINES && end < rest.len() {
+            lines.push(clamp_staff_line(rest));
+            break;
+        }
+        lines.push(rest[..end].to_string());
+        rest = rest[end..].trim_start();
+    }
+    lines.remove(0);
+    lines
+}
+
+/// The staff menu's text: the last result, then in full every warning the
+/// result does not already show.
+fn staff_lines(session: &KeelSession) -> String {
+    let status = clamp_staff_line(&session.staff_status);
+    let waiting: Vec<&String> = session.storage_warnings.iter().filter(|w| !status.contains(w.as_str())).collect();
+    let mut lines: Vec<String> = Vec::new();
+    for (shown, warning) in waiting.iter().enumerate() {
+        let wrapped = wrap_staff_line(warning);
+        if lines.len() + wrapped.len() > STAFF_MENU_LINES {
+            lines.push(format!("(+{} MORE)", waiting.len() - shown));
+            break;
+        }
+        lines.extend(wrapped);
+    }
+    if !status.is_empty() {
+        lines.insert(0, status);
+    }
+    lines.join("\n")
+}
+
 fn build_in_memory_slots(skin: &SkinPack) -> std::collections::HashMap<String, keel_core::PrizeSlot> {
     skin.prize_tiers_best_first()
         .into_iter()
@@ -229,7 +328,10 @@ impl KeelSession {
 
     pub fn with_world(skin: SkinPack, world: WorldScene) -> Self {
         let language = skin.default_language;
-        let storage_warnings = world.problem.iter().cloned().collect();
+        let storage_warnings: Vec<String> = world.problem.iter().flat_map(|p| p.lines()).map(String::from).collect();
+        for warning in &storage_warnings {
+            eprintln!("{warning}");
+        }
         let (stocked, prize) = prize_slot_from_skin(&skin);
         let engine = RideEngine::new(
             keel_core::brain::DEFAULT_TRACK_LENGTH_MM,
@@ -1415,13 +1517,8 @@ impl KeelRenderer {
                     pass.set_vertex_buffer(1, inst_buf.slice(..));
                     pass.set_index_buffer(mesh.index_buf.slice(..), wgpu::IndexFormat::Uint32);
                     if self.mobile {
-                        for (i, model) in mesh.models.iter().enumerate() {
-                            let mvp = view_proj * *model;
-                            for section in &mesh.sections {
-                                if visible(mvp, section.lo, section.hi) {
-                                    pass.draw_indexed(section.indices.clone(), 0, i as u32..i as u32 + 1);
-                                }
-                            }
+                        for (i, indices) in visible_sections(&mesh.copies, view_proj) {
+                            pass.draw_indexed(indices, 0, i..i + 1);
                         }
                     } else {
                         pass.draw_indexed(0..mesh.index_count, 0, 0..*inst_count);
@@ -1444,7 +1541,7 @@ impl KeelRenderer {
             }
 
             // Volumetric underwater light shafts
-            if self.fx_vertex_count > 0 {
+            if self.fx_vertex_count > 0 && mood.shafts > 0.0 {
                 pass.set_pipeline(&self.pipeline_fx);
                 pass.set_bind_group(0, &self.camera_bind_group, &[]);
                 pass.set_vertex_buffer(0, self.fx_vertex_buf.slice(..));
@@ -1669,7 +1766,11 @@ fn build_hud_snapshot(session: &KeelSession, width: u32, height: u32) -> HudSnap
         staff_open: session.staff_menu_open,
         rides_count: session.engine.completed_rides,
         prize_left: session.engine.prize.left_for_slot(session.engine.stocked),
-        staff_status: clamp_staff_line(&session.staff_status),
+        staff_status: if session.staff_menu_open {
+            staff_lines(session)
+        } else {
+            clamp_staff_line(&session.staff_status)
+        },
     }
 }
 
@@ -1802,14 +1903,13 @@ fn upload_single_pbr_mesh(
         contents: bytemuck::cast_slice(&prim.mesh.vertices),
         usage: wgpu::BufferUsages::VERTEX,
     });
-    let (sorted, sections) = if instances.is_empty() {
-        (Vec::new(), Vec::new())
-    } else {
-        section_indices(&prim.mesh.vertices, &prim.mesh.indices)
-    };
+    let models: Vec<Mat4> = instances.iter().map(|i| Mat4::from_cols_array_2d(&i.model)).collect();
+    let (sorted, copies) = place_copies(&prim.mesh.vertices, &prim.mesh.indices, &models);
+    // Sorting drops corners left over from the last whole triangle.
+    let indices = if sorted.is_empty() { &prim.mesh.indices } else { &sorted };
     let index_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("keel-mesh-ibo"),
-        contents: bytemuck::cast_slice(if sorted.is_empty() { &prim.mesh.indices } else { &sorted }),
+        contents: bytemuck::cast_slice(indices),
         usage: wgpu::BufferUsages::INDEX,
     });
 
@@ -1882,11 +1982,10 @@ fn upload_single_pbr_mesh(
     };
 
     GpuMesh {
-        sections,
-        models: instances.iter().map(|i| Mat4::from_cols_array_2d(&i.model)).collect(),
+        copies,
         vertex_buf,
         index_buf,
-        index_count: prim.mesh.indices.len() as u32,
+        index_count: indices.len() as u32,
         material_bg,
         static_instances,
     }
@@ -2447,18 +2546,218 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_scene_still_counts_when_prizes_are_off() {
-        let opened = |skin: SkinPack, refusal: Option<&str>| {
+    fn staff_can_read_every_reason_whatever_else_is_wrong() {
+        let skin = SkinPack::default();
+        let long = format!("scene.json: {}wrong", "very ".repeat(30));
+        for fault in [None, Some("SKIN REFUSED: title_en"), Some("storage disabled: database"), Some(NO_DATA_DIR_REASON)] {
             let mut world = WorldScene::build_deep_sea(&skin);
-            world.problem = Some("scene.json: rock.glb is missing".into());
-            let mut session = KeelSession::with_world(skin, world);
-            if let Some(refusal) = refusal {
-                session.disable_prizes(refusal.into());
+            world.problem = Some(format!("{long}\nkelp.glb: indices are Float\nvault.glb: missing"));
+            let mut session = KeelSession::with_world(skin.clone(), world);
+            if let Some(fault) = fault {
+                session.disable_prizes(fault.into());
             }
-            session.on_button(BUTTON_STAFF_MENU, true);
-            session.staff_status
+            // Opening the menu, and then any action in it.
+            for button in [BUTTON_STAFF_MENU, BUTTON_LANG_TOGGLE, BUTTON_OK_BOOST, BUTTON_LEFT, BUTTON_RIGHT] {
+                session.on_button(button, true);
+                let drawn: serde_json::Value = serde_json::from_str(&session.overlay_commands(2160, 3840)).unwrap();
+                let texts: Vec<&str> = drawn.as_array().unwrap().iter()
+                    .filter(|op| op[0] == "text").map(|op| op[8].as_str().unwrap()).collect();
+                let all = texts.join(" ");
+                for reason in [long.as_str(), "kelp.glb: indices are Float", "vault.glb: missing"].into_iter().chain(fault) {
+                    assert!(all.contains(reason), "{fault:?}, button {button}: \"{reason}\" is not in {all}");
+                }
+                assert!(texts.iter().all(|t| t.chars().count() <= STAFF_STATUS_MAX_CHARS && !t.contains('\n')), "{texts:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_reason_is_drawn_once_and_the_menu_stays_on_the_screen() {
+        let skin = SkinPack::default();
+        let mut world = WorldScene::build_deep_sea(&skin);
+        world.problem = Some("kelp.glb: junk".into());
+        let mut session = KeelSession::with_world(skin.clone(), world);
+        session.on_button(BUTTON_STAFF_MENU, true);
+        assert_eq!(session.overlay_commands(2160, 3840).matches("kelp.glb: junk").count(), 1);
+
+        // Even hundreds of warnings leave the gauges below the menu alone.
+        session.storage_warnings = (0..300).map(|i| format!("PRIZE TIER {i} HAS NO STOCK")).collect();
+        let drawn: serde_json::Value = serde_json::from_str(&session.overlay_commands(2160, 3840)).unwrap();
+        let bottom = drawn.as_array().unwrap().iter().filter(|op| op[0] == "rect" && op[2] == 691)
+            .map(|op| op[2].as_i64().unwrap() + op[4].as_i64().unwrap()).max().unwrap();
+        assert!(bottom < 3072, "the staff menu ends at {bottom}");
+        assert!(session.overlay_commands(2160, 3840).contains("MORE"), "the rest is counted");
+    }
+
+    #[test]
+    fn every_reason_is_logged() {
+        const CHILD: &str = "KEEL_TEST_LOGS_REASONS";
+        if std::env::var(CHILD).is_ok() {
+            let skin = SkinPack::default();
+            let mut world = WorldScene::build_deep_sea(&skin);
+            world.problem = Some("scene.json: rock.glb: junk\nkelp.glb: missing".into());
+            KeelSession::with_world(skin, world);
+            return;
+        }
+        let run = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "renderer::tests::every_reason_is_logged", "--nocapture"])
+            .env(CHILD, "1").output().unwrap();
+        let log = String::from_utf8_lossy(&run.stderr);
+        for reason in ["scene.json: rock.glb: junk", "kelp.glb: missing"] {
+            assert!(log.contains(reason), "{reason} is not in the log: {log}");
+        }
+    }
+
+    /// `None` without a GPU on the build server.
+    fn picture(session: &KeelSession, kiosk: bool) -> Option<Vec<u8>> {
+        match KeelRenderer::headless_pixels(session, 270, 480, kiosk) {
+            Ok(pixels) => Some(pixels),
+            Err(e) if e.contains("No wgpu adapter available") && std::env::var("CI").is_ok() => None,
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    fn largest_difference(a: &[u8], b: &[u8]) -> u8 {
+        a.iter().zip(b).map(|(x, y)| x.abs_diff(*y)).max().unwrap()
+    }
+
+    /// The start of a black course whose light shafts are `here` until 90% and `later` at the end.
+    fn black_world(here: f32, later: f32) -> KeelSession {
+        let mood = |at: f32, shafts: f32| format!(r#"{{ "at": {at}, "fog": [0,0,0], "sky": [0,0,0], "shafts": {shafts} }}"#);
+        let json = format!(
+            r#"{{ "track": {{ "straight": 575 }}, "moods": [{}, {}, {}] }}"#,
+            mood(0.0, here), mood(0.9, here), mood(1.0, later)
+        );
+        let skin = SkinPack::default();
+        let world = WorldScene::from_scene(&skin, Scene::from_json_str(&json).unwrap(), None).unwrap();
+        KeelSession::with_world(skin, world)
+    }
+
+    #[test]
+    fn a_long_warning_wraps_and_keeps_every_word() {
+        let words = "kelp.glb: ".to_string() + &"wrong ".repeat(40);
+        let lines = wrap_staff_line(words.trim());
+        assert_eq!(lines.join(" "), words.trim());
+        assert!(lines.len() == 3 && lines.iter().all(|l| l.chars().count() <= STAFF_STATUS_MAX_CHARS), "{lines:?}");
+        // One word of 200 letters, Arabic text, and more than four lines.
+        let name = "م".repeat(200);
+        assert_eq!(wrap_staff_line(&name).concat(), name);
+        let endless = wrap_staff_line(&"wrong ".repeat(400));
+        assert!(endless.len() == STAFF_WARNING_LINES && endless[3].ends_with("..."), "{endless:?}");
+        assert!(wrap_staff_line("").is_empty());
+    }
+
+    /// Kiosk draw calls for a rock `size` metres across in its file, two sizes
+    /// ahead of a camera that looks along the course.
+    fn rock_draws(size: f32, scale: f32, extra: &[Mat4]) -> (usize, usize) {
+        let world = ball_world(size, scale).world;
+        let rock = &world.meshes.last().unwrap().mesh;
+        let model = Mat4::from_translation(Vec3::Z * 20.0) * Mat4::from_scale(Vec3::splat(scale));
+        let models: Vec<Mat4> = std::iter::once(model).chain(extra.iter().copied()).collect();
+        let (sorted, copies) = place_copies(&rock.vertices, &rock.indices, &models);
+        assert_eq!(sorted.len(), rock.indices.len());
+        // Every copy still draws each triangle once, in unbroken order.
+        for copy in &copies {
+            let mut next = 0;
+            for section in &copy.sections {
+                assert_eq!(section.indices.start, next);
+                next = section.indices.end;
+            }
+            assert_eq!(next as usize, sorted.len());
+        }
+        let camera = Mat4::perspective_rh(54f32.to_radians(), 9.0 / 16.0, 0.25, 95.0)
+            * Mat4::look_at_rh(Vec3::ZERO, Vec3::Z, Vec3::Y);
+        let drawn: Vec<_> = visible_sections(&copies, camera).collect();
+        (drawn.iter().filter(|(copy, _)| *copy == 0).count(), drawn.len())
+    }
+
+    #[test]
+    fn a_scaled_rock_costs_as_many_draws_as_a_rock_of_that_size() {
+        assert_eq!(rock_draws(10.0, 1.0, &[]).0, 2);
+        for (size, scale) in [(1000.0, 0.01), (10_000.0, 0.001), (0.1, 100.0), (0.01, 1000.0)] {
+            assert_eq!(rock_draws(size, scale, &[]).0, 2, "{size} m at {scale}");
+        }
+        // A large rock is still cut, whatever its file says.
+        assert_eq!(rock_draws(60.0, 1.0, &[]).0, rock_draws(0.6, 100.0, &[]).0);
+        assert!(rock_draws(60.0, 1.0, &[]).0 >= 5);
+        // A huge copy of the same model elsewhere does not make the small one cost more.
+        let huge = Mat4::from_translation(Vec3::Z * -5000.0) * Mat4::from_scale(Vec3::splat(100.0));
+        assert_eq!(rock_draws(10.0, 1.0, &[huge]), (2, 2));
+    }
+
+    #[test]
+    fn zero_shafts_draw_none_even_when_a_later_mood_has_some() {
+        for kiosk in [false, true] {
+            let shot = |here, later| picture(&black_world(here, later), kiosk);
+            let (Some(none), Some(later), Some(faint), Some(some)) =
+                (shot(0.0, 0.0), shot(0.0, 0.3), shot(0.01, 0.3), shot(0.28, 0.3)) else { return };
+            assert_eq!(largest_difference(&none, &later), 0, "kiosk {kiosk}: shafts of 0 are visible");
+            let (faint, some) = (largest_difference(&none, &faint), largest_difference(&none, &some));
+            assert!(faint <= 4, "kiosk {kiosk}: shafts jump in by {faint} at 0.01");
+            assert!(some > 20, "kiosk {kiosk}: shafts of 0.28 are gone ({some})");
+        }
+    }
+
+    /// A rough stone ball `size` across in its own file, standing in the world at `scale`.
+    fn ball_world(size: f32, scale: f32) -> KeelSession {
+        let mut ball = keel_core::MeshData::empty();
+        let n = 64usize;
+        let at = |i: usize, k: usize| {
+            let (a, b) = (i as f32 / n as f32 * std::f32::consts::PI, k as f32 / n as f32 * std::f32::consts::TAU);
+            Vec3::new(a.sin() * b.cos(), a.sin() * b.sin(), a.cos()) * size / 2.0
         };
-        assert_eq!(opened(SkinPack::default(), Some("SKIN REFUSED: title_en")), "SKIN REFUSED: title_en (+1 MORE)");
-        assert_eq!(opened(prize_skin(3, true, 3, 60_000), None), format!("{NO_DATA_DIR_REASON} (+1 MORE)"));
+        for i in 0..n {
+            for k in 0..n {
+                ball.push_tri(at(i, k), at(i + 1, k), at(i + 1, k + 1), [1.0; 3], 0.0);
+                ball.push_tri(at(i, k), at(i + 1, k + 1), at(i, k + 1), [1.0; 3], 0.0);
+            }
+        }
+        for (i, v) in ball.vertices.iter_mut().enumerate() {
+            v.uv = [[0.0, 0.0], [0.1, 0.0], [0.1, 0.1]][i % 3];
+        }
+        let mut session = black_world(0.0, 0.0);
+        let ahead = session.world.track.sample_frame(session.active_progress()).position + Vec3::new(0.0, 4.0, 16.0);
+        session.world.static_instances.push(keel_core::SceneInstance {
+            mesh_id: session.world.meshes.len(),
+            model: Mat4::from_translation(ahead) * Mat4::from_scale(Vec3::splat(scale)),
+        });
+        session.world.meshes.push(PbrPrimitiveMesh {
+            mesh: ball,
+            material: keel_core::PbrMaterialData {
+                metallic_factor: 0.0,
+                roughness_factor: 0.9,
+                base_color_tex: Some(TextureData::solid([255; 4])),
+                ..Default::default()
+            },
+        });
+        session
+    }
+
+    #[test]
+    fn a_scaled_model_keeps_its_grain_in_real_metres() {
+        for kiosk in [false, true] {
+            let Some(own) = picture(&ball_world(10.0, 1.0), kiosk) else { return };
+            let empty = picture(&black_world(0.0, 0.0), kiosk).unwrap();
+            assert!(largest_difference(&own, &empty) > 40, "kiosk {kiosk}: the ball is not in the picture");
+            for (size, scale) in [(1000.0, 0.01), (10_000.0, 0.001), (0.1, 100.0)] {
+                let scaled = picture(&ball_world(size, scale), kiosk).unwrap();
+                let far_off = own.chunks(4).zip(scaled.chunks(4)).filter(|(a, b)| largest_difference(a, b) > 3).count();
+                println!("kiosk {kiosk}, {size} m at {scale}: {far_off} pixels, most {}", largest_difference(&own, &scaled));
+                assert!(far_off < 130, "kiosk {kiosk}, {size} m at {scale}: {far_off} pixels of {} differ", 270 * 480);
+            }
+        }
+    }
+
+    #[test]
+    fn a_picture_or_mesh_the_gpu_cannot_take_does_not_stop_the_kiosk() {
+        for kiosk in [false, true] {
+            let mut session = black_world(0.0, 0.0);
+            let hull = session.world.sub_mesh_ids[0];
+            session.world.meshes[hull].material.base_color_tex =
+                Some(TextureData { width: 40_000, height: 1, rgba: vec![200; 160_000] });
+            let mut torn = ball_world(4.0, 1.0);
+            torn.world.meshes.last_mut().unwrap().mesh.indices.truncate(3 * 64 + 1);
+            if picture(&session, kiosk).is_none() || picture(&torn, kiosk).is_none() { return }
+        }
     }
 }

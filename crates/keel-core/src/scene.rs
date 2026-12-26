@@ -114,11 +114,11 @@ impl Default for Light {
 }
 
 /// A file name that cannot lead out of its folder.
-pub(crate) fn is_plain_file_name(name: &str) -> bool {
+pub(crate) fn stays_in_folder(name: &str) -> bool {
     !name.is_empty()
         && !name.starts_with('.')
         && !name.contains("..")
-        && !name.contains(|c: char| c.is_control() || matches!(c, '/' | '\\' | ':' | '%'))
+        && !name.contains(|c: char| c.is_control() || matches!(c, '/' | '\\' | ':'))
 }
 
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
@@ -141,6 +141,8 @@ impl Scene {
 
     /// Reads a scene and refuses anything the engine cannot draw.
     pub fn from_json_str(json: &str) -> Result<Self, String> {
+        // Some editors save a byte order mark in front of the text.
+        let json = json.strip_prefix('\u{feff}').unwrap_or(json);
         let scene: Self = serde_json::from_str(json).map_err(|e| e.to_string())?;
         scene.check()?;
         Ok(scene)
@@ -165,7 +167,7 @@ impl Scene {
         }
         let files = [&self.hero, &self.rotors, &self.stand_in];
         for file in files.into_iter().flatten().chain(self.models.iter().map(|m| &m.file)) {
-            if !is_plain_file_name(file) || !file.to_ascii_lowercase().ends_with(".glb") {
+            if !stays_in_folder(file) || file.contains('%') || !file.to_ascii_lowercase().ends_with(".glb") {
                 return Err(format!("\"{file}\" must be the plain name of a .glb file beside {SCENE_FILE}"));
             }
         }
