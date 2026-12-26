@@ -12,7 +12,9 @@ import java.util.Locale;
 import java.util.Set;
 
 /**
- * Copies the sculpted zone models ({@code assets/models/*.glb}) out of the APK
+ * Copies the models, the data and pictures that travel beside them
+ * ({@code .glb}, {@code .bin}, {@code .png}, {@code .jpg} and {@code .jpeg} in
+ * {@code assets/models/}) and {@code assets/models/scene.json} out of the APK
  * into a plain folder the native engine can open by path.
  *
  * <p>Pure Java (no Android imports) so it runs in the JVM unit tests. A file is
@@ -48,14 +50,19 @@ public final class ModelAssetExtractor {
 
     private static final String STAMP = ".stamp";
     private static final String TEMP = ".tmp";
+    private static final String[] ENDINGS = {".glb", ".bin", ".png", ".jpg", ".jpeg"};
 
     private ModelAssetExtractor() {}
 
-    /** A plain {@code .glb} file name with no folder parts. */
+    /** A model, or a file a model may ask for, with no folder parts; or the scene file. */
     static boolean isModelName(String name) {
         if (name == null || name.isEmpty() || name.startsWith(".")) return false;
         if (name.contains("/") || name.contains("\\") || name.contains("..")) return false;
-        return name.toLowerCase(Locale.ROOT).endsWith(".glb");
+        String lower = name.toLowerCase(Locale.ROOT);
+        for (String ending : ENDINGS) {
+            if (lower.endsWith(ending)) return true;
+        }
+        return name.equals("scene.json");
     }
 
     public static Result extract(AssetSource assets, String assetDir, File outDir, String apkStamp)

@@ -28,7 +28,8 @@ pub struct HudSnapshot {
     pub staff_open: bool,
     pub rides_count: u64,
     pub prize_left: u64,
-    /// Result of the last staff action (export, restock, new event).
+    /// Result of the last staff action (export, restock, new event), then one
+    /// line for each warning staff should read.
     pub staff_status: String,
 }
 
@@ -455,7 +456,10 @@ trait HudPainter {
         if snap.staff_open {
             let cy = (h * 0.18) as i32;
             let cw = track_w;
-            self.fill_rect_fast(margin_x, cy, cw, (330.0 * s) as i32, [10, 12, 22, 235]);
+            // The status line has room of its own. Each line after it adds some.
+            let line_h = (44.0 * s).max(12.0);
+            let more = snap.staff_status.lines().skip(1).count() as f32 * line_h;
+            self.fill_rect_fast(margin_x, cy, cw, (330.0 * s + more) as i32, [10, 12, 22, 235]);
             self.fill_rect_fast(margin_x, cy, cw, (5.0 * s).max(2.0) as i32, col_amber);
             let title = if is_rtl { "قائمة المشغّل" } else { "STAFF MENU" };
             let stats = format!(
@@ -497,11 +501,11 @@ trait HudPainter {
                 col_amber,
                 is_rtl,
             );
-            if !snap.staff_status.is_empty() {
+            for (i, line) in snap.staff_status.lines().enumerate() {
                 self.draw_text(
-                    &snap.staff_status,
+                    line,
                     margin_x + (32.0 * s) as i32,
-                    cy + (254.0 * s) as i32,
+                    cy + (254.0 * s + i as f32 * line_h) as i32,
                     cw - (64.0 * s) as i32,
                     (32.0 * s).max(10.0),
                     Weight::BOLD,

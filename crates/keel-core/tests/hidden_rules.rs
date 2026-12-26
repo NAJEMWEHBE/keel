@@ -3,8 +3,8 @@
 
 use keel_core::brain::MAX_COUNTER;
 use keel_core::csc::{CadenceTracker, MAX_VALID_RPM_X10};
-use keel_core::world::{zone_for_progress, zone_tint};
-use keel_core::{PrizeSlot, RideEngine, RideState, SkinPack, SplineTrack};
+use keel_core::world::zone_for_progress;
+use keel_core::{PrizeSlot, RideEngine, RideState, Scene, SkinPack, SplineTrack};
 
 #[test]
 fn progress_fraction_zero_track_length_is_finite_not_nan() {
@@ -129,6 +129,7 @@ fn prize_slot_never_exceeds_stock_or_cap_exhaustive() {
 
 #[test]
 fn zone_lookup_and_skin_label_never_go_out_of_range() {
+    let ocean = Scene::deep_sea();
     let skin = SkinPack::default();
     let empty_skin = SkinPack {
         zones: Vec::new(),
@@ -150,9 +151,9 @@ fn zone_lookup_and_skin_label_never_go_out_of_range() {
         ] {
             let z = zone_for_progress(p);
             assert!(z < 5, "zone_for_progress({p})={z}");
-            let tint = zone_tint(p);
-            assert!(tint.shaft_strength.is_finite());
-            assert!(tint.fog.iter().all(|c| c.is_finite()));
+            let mood = ocean.mood(p);
+            assert!(mood.shafts.is_finite());
+            assert!(mood.fog.iter().all(|c| c.is_finite()));
         }
         engine.distance_mm = engine.track_length_mm.saturating_add(50_000);
         let idx = engine.zone_index(zones);

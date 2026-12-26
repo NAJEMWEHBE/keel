@@ -4,10 +4,9 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use crate::storage::{system_epoch_ms, utc_day_key, ExportedReports, RideTelemetry, SessionStorage};
 use keel_core::brain::{TICK_ABANDONED, TICK_FINISHED, TICK_REJECTED};
-use keel_core::world::zone_tint;
 use keel_core::{
-    CadenceTracker, Language, PbrPrimitiveMesh, RideEngine, RideState, SensorState, SkinPack,
-    TextureData, Vertex, WorldScene, ZoneTint,
+    CadenceTracker, Language, PbrPrimitiveMesh, RideEngine, RideState, Scene, SensorState, SkinPack,
+    SplineFrame, TextureData, Vertex, WorldScene,
 };
 use std::path::Path;
 use wgpu::util::DeviceExt;
@@ -28,6 +27,9 @@ struct CameraUniform {
     light_dir_boost: [f32; 4],
     /// rgb = zone depth glow, w = overhead light shaft strength.
     zone_fx: [f32; 4],
+    sun: [f32; 4],
+    sky_light: [f32; 4],
+    ground_light: [f32; 4],
 }
 
 #[repr(C)]
@@ -58,11 +60,19 @@ struct GpuMesh {
     index_count: u32,
     material_bg: wgpu::BindGroup,
     static_instances: Option<(wgpu::Buffer, u32)>,
-    sections: Vec<Section>,
-    models: Vec<Mat4>,
+    copies: Vec<PlacedCopy>,
 }
 
+/// One place a mesh stands, split along its length so the kiosk can skip the
+/// parts its camera does not see.
+struct PlacedCopy {
+    model: Mat4,
+    sections: Vec<Section>,
+}
+
+#[derive(Clone)]
 struct Section {
+    bin: i32,
     indices: std::ops::Range<u32>,
     lo: Vec3,
     hi: Vec3,
@@ -77,26 +87,70 @@ fn visible(m: Mat4, lo: Vec3, hi: Vec3) -> bool {
     })
 }
 
+/// Length of a section in the world, in meters.
+const SECTION_METRES: f32 = 12.0;
+
+/// How much a placed model is enlarged along its own z axis.
+fn scale_of(model: &Mat4) -> f32 {
+    let scale = model.z_axis.truncate().length();
+    if scale.is_finite() && scale > 0.0 { scale } else { 1.0 }
+}
+
+/// Cuts a mesh into sections for its largest copy. All copies share the sorted
+/// indices, and a smaller copy joins neighbours until its sections are as long.
+fn place_copies(vertices: &[Vertex], indices: &[u32], models: &[Mat4]) -> (Vec<u32>, Vec<PlacedCopy>) {
+    let largest = models.iter().map(scale_of).fold(0.0, f32::max);
+    if largest == 0.0 {
+        return (Vec::new(), Vec::new());
+    }
+    let (sorted, sections) = section_indices(vertices, indices, largest);
+    let copies = models.iter().map(|model| {
+        let share = f64::from(scale_of(model)) / f64::from(largest);
+        let mut joined: Vec<Section> = Vec::new();
+        for section in &sections {
+            let bin = (f64::from(section.bin) * share).floor() as i32;
+            match joined.last_mut().filter(|last| last.bin == bin) {
+                Some(last) => {
+                    last.indices.end = section.indices.end;
+                    last.lo = last.lo.min(section.lo);
+                    last.hi = last.hi.max(section.hi);
+                }
+                None => joined.push(Section { bin, ..section.clone() }),
+            }
+        }
+        PlacedCopy { model: *model, sections: joined }
+    });
+    (sorted, copies.collect())
+}
+
+/// What the kiosk draws of a mesh: the copy and the indices of each visible section.
+fn visible_sections(copies: &[PlacedCopy], view_proj: Mat4) -> impl Iterator<Item = (u32, std::ops::Range<u32>)> + '_ {
+    copies.iter().enumerate().flat_map(move |(i, copy)| {
+        let mvp = view_proj * copy.model;
+        copy.sections.iter().filter(move |s| visible(mvp, s.lo, s.hi)).map(move |s| (i as u32, s.indices.clone()))
+    })
+}
+
 // Sort once along the dive axis. Bounds include all three vertices even
 // when a triangle straddles a section or crosses the camera position.
-fn section_indices(vertices: &[Vertex], indices: &[u32]) -> (Vec<u32>, Vec<Section>) {
+fn section_indices(vertices: &[Vertex], indices: &[u32], scale: f32) -> (Vec<u32>, Vec<Section>) {
     let mut bins = std::collections::BTreeMap::<i32, Vec<u32>>::new();
     for tri in indices.as_chunks::<3>().0 {
         let z = tri.iter().map(|&i| vertices[i as usize].position[2]).sum::<f32>() / 3.0;
-        bins.entry((z / 12.0).floor() as i32).or_default().extend_from_slice(tri);
+        bins.entry((z * scale / SECTION_METRES).floor() as i32).or_default().extend_from_slice(tri);
     }
     let mut sorted = Vec::with_capacity(indices.len());
     let mut sections = Vec::new();
-    for bin in bins.into_values() {
+    for (bin, corners) in bins {
         let start = sorted.len() as u32;
         let (mut lo, mut hi) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
-        for i in bin {
+        for i in corners {
             let p = Vec3::from_array(vertices[i as usize].position);
             lo = lo.min(p);
             hi = hi.max(p);
             sorted.push(i);
         }
-        sections.push(Section { indices: start..sorted.len() as u32, lo, hi });
+        sections.push(Section { bin, indices: start..sorted.len() as u32, lo, hi });
     }
     (sorted, sections)
 }
@@ -129,7 +183,7 @@ pub struct KeelSession {
     pub last_prize_tier: Option<String>,
     /// One-line result of the last staff action, shown in the staff menu.
     pub staff_status: String,
-    /// Storage problems that did not stop the kiosk.
+    /// Scene and storage problems that did not stop the kiosk.
     pub storage_warnings: Vec<String>,
     /// Set when lasting storage is unavailable so stocked/capped prizes stay off.
     prizes_disabled_reason: Option<String>,
@@ -191,6 +245,53 @@ pub fn format_staff_warnings(warnings: &[String]) -> String {
     format!("{head}{suffix}")
 }
 
+/// Lines one warning may take in the staff menu, and all of them together.
+const STAFF_WARNING_LINES: usize = 4;
+const STAFF_MENU_LINES: usize = 40;
+
+/// Splits a warning into staff lines at its spaces.
+fn wrap_staff_line(warning: &str) -> Vec<String> {
+    let mut lines = vec![String::new()];
+    let mut rest = warning;
+    while !rest.is_empty() {
+        // A word longer than a whole line is cut.
+        let fits = rest.char_indices().nth(STAFF_STATUS_MAX_CHARS).map_or(rest.len(), |(at, _)| at);
+        let end = if fits == rest.len() || rest[fits..].starts_with(' ') {
+            fits
+        } else {
+            rest[..fits].rfind(' ').filter(|&at| at > 0).unwrap_or(fits)
+        };
+        if lines.len() == STAFF_WARNING_LINES && end < rest.len() {
+            lines.push(clamp_staff_line(rest));
+            break;
+        }
+        lines.push(rest[..end].to_string());
+        rest = rest[end..].trim_start();
+    }
+    lines.remove(0);
+    lines
+}
+
+/// The staff menu's text: the last result, then in full every warning the
+/// result does not already show.
+fn staff_lines(session: &KeelSession) -> String {
+    let status = clamp_staff_line(&session.staff_status);
+    let waiting: Vec<&String> = session.storage_warnings.iter().filter(|w| !status.contains(w.as_str())).collect();
+    let mut lines: Vec<String> = Vec::new();
+    for (shown, warning) in waiting.iter().enumerate() {
+        let wrapped = wrap_staff_line(warning);
+        if lines.len() + wrapped.len() > STAFF_MENU_LINES {
+            lines.push(format!("(+{} MORE)", waiting.len() - shown));
+            break;
+        }
+        lines.extend(wrapped);
+    }
+    if !status.is_empty() {
+        lines.insert(0, status);
+    }
+    lines.join("\n")
+}
+
 fn build_in_memory_slots(skin: &SkinPack) -> std::collections::HashMap<String, keel_core::PrizeSlot> {
     skin.prize_tiers_best_first()
         .into_iter()
@@ -227,6 +328,10 @@ impl KeelSession {
 
     pub fn with_world(skin: SkinPack, world: WorldScene) -> Self {
         let language = skin.default_language;
+        let storage_warnings: Vec<String> = world.problem.iter().flat_map(|p| p.lines()).map(String::from).collect();
+        for warning in &storage_warnings {
+            eprintln!("{warning}");
+        }
         let (stocked, prize) = prize_slot_from_skin(&skin);
         let engine = RideEngine::new(
             keel_core::brain::DEFAULT_TRACK_LENGTH_MM,
@@ -257,7 +362,7 @@ impl KeelSession {
             last_ride_id: None,
             last_prize_tier: None,
             staff_status: String::new(),
-            storage_warnings: Vec::new(),
+            storage_warnings,
             prizes_disabled_reason: None,
             in_memory_prizes: std::collections::HashMap::new(),
             wall_clock_ms: system_epoch_ms,
@@ -355,7 +460,10 @@ impl KeelSession {
             return format_staff_warnings(&self.storage_warnings);
         }
         if let Some(reason) = &self.prizes_disabled_reason {
-            return clamp_staff_line(reason);
+            // The reason leads, and anything else, such as a refused scene, is counted.
+            let others = self.storage_warnings.iter().filter(|w| *w != reason);
+            let lines: Vec<String> = std::iter::once(reason).chain(others).cloned().collect();
+            return format_staff_warnings(&lines);
         }
         format_staff_warnings(&self.storage_warnings)
     }
@@ -844,6 +952,9 @@ impl KeelRenderer {
             sky_fog_color: [0.04, 0.16, 0.28, 0.010],
             light_dir_boost: [0.22, 0.96, 0.18, 0.0],
             zone_fx: [0.0, 0.0, 0.0, 1.0],
+            sun: [0.0; 4],
+            sky_light: [0.0; 4],
+            ground_light: [0.0; 4],
         };
         let camera_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("keel-camera-ubo"),
@@ -1255,29 +1366,26 @@ impl KeelRenderer {
         let fov_deg = 54.0 + session.boost_fov_blend * 10.0;
         let aspect = self.width as f32 / self.height as f32;
 
-        // Astra chase camera: 18° above stern, hull ~38% of portrait width
-        let cam_pos = frame.position - frame.forward * 8.8 + frame.up * 2.9;
-        let cam_target = frame.position + frame.forward * 14.5 + frame.up * 0.25;
-        let view = Mat4::look_at_rh(cam_pos, cam_target, Vec3::Y);
+        let (cam_pos, view) = chase_view(&frame);
         let proj = Mat4::perspective_rh(fov_deg.to_radians(), aspect, 0.25, if self.mobile { 95.0 } else { 320.0 });
         let view_proj = proj * view;
 
-        let (fog, sky_fog, tint) = water_colors(&session.skin, progress);
-        let caustic_strength = (1.0 - progress * 0.72).clamp(0.18, 1.0);
-        let fog_density = 0.0085 + progress * 0.0055;
+        let scene = &session.world.scene;
+        let mood = scene.mood(progress);
+        let (fog, sky_fog) = background(scene, &session.skin, progress);
+        let [sun_x, sun_y, sun_z] = scene.light.from;
+        let light = |[r, g, b]: [f32; 3]| [r, g, b, 0.0];
 
         let ubo = CameraUniform {
             view_proj: view_proj.to_cols_array_2d(),
             camera_pos: [cam_pos.x, cam_pos.y, cam_pos.z, session.elapsed_wall_sec],
-            fog_color: [fog[0], fog[1], fog[2], caustic_strength],
-            sky_fog_color: [sky_fog[0], sky_fog[1], sky_fog[2], fog_density],
-            light_dir_boost: [0.22, 0.96, 0.16, session.boost_fov_blend],
-            zone_fx: [
-                tint.depth_glow[0],
-                tint.depth_glow[1],
-                tint.depth_glow[2],
-                tint.shaft_strength,
-            ],
+            fog_color: [fog[0], fog[1], fog[2], scene.caustics_at(progress)],
+            sky_fog_color: [sky_fog[0], sky_fog[1], sky_fog[2], scene.haze_at(progress)],
+            light_dir_boost: [sun_x, sun_y, sun_z, session.boost_fov_blend],
+            zone_fx: [mood.glow[0], mood.glow[1], mood.glow[2], mood.shafts],
+            sun: light(scene.light.sun),
+            sky_light: light(scene.light.sky),
+            ground_light: light(scene.light.ground),
         };
         self.queue.write_buffer(&self.camera_buf, 0, bytemuck::bytes_of(&ubo));
 
@@ -1409,13 +1517,8 @@ impl KeelRenderer {
                     pass.set_vertex_buffer(1, inst_buf.slice(..));
                     pass.set_index_buffer(mesh.index_buf.slice(..), wgpu::IndexFormat::Uint32);
                     if self.mobile {
-                        for (i, model) in mesh.models.iter().enumerate() {
-                            let mvp = view_proj * *model;
-                            for section in &mesh.sections {
-                                if visible(mvp, section.lo, section.hi) {
-                                    pass.draw_indexed(section.indices.clone(), 0, i as u32..i as u32 + 1);
-                                }
-                            }
+                        for (i, indices) in visible_sections(&mesh.copies, view_proj) {
+                            pass.draw_indexed(indices, 0, i..i + 1);
                         }
                     } else {
                         pass.draw_indexed(0..mesh.index_count, 0, 0..*inst_count);
@@ -1438,7 +1541,7 @@ impl KeelRenderer {
             }
 
             // Volumetric underwater light shafts
-            if self.fx_vertex_count > 0 {
+            if self.fx_vertex_count > 0 && mood.shafts > 0.0 {
                 pass.set_pipeline(&self.pipeline_fx);
                 pass.set_bind_group(0, &self.camera_bind_group, &[]);
                 pass.set_vertex_buffer(0, self.fx_vertex_buf.slice(..));
@@ -1663,28 +1766,48 @@ fn build_hud_snapshot(session: &KeelSession, width: u32, height: u32) -> HudSnap
         staff_open: session.staff_menu_open,
         rides_count: session.engine.completed_rides,
         prize_left: session.engine.prize.left_for_slot(session.engine.stocked),
-        staff_status: clamp_staff_line(&session.staff_status),
+        staff_status: if session.staff_menu_open {
+            staff_lines(session)
+        } else {
+            clamp_staff_line(&session.staff_status)
+        },
     }
 }
 
-/// The water fog and upper scatter at dive `progress`: the five-zone palette
-/// ([`keel_core::world::zone_tint`]) blended with the skin's own water colours
-/// so branded skins keep their hue.
-fn water_colors(skin: &SkinPack, progress: f32) -> ([f32; 3], [f32; 3], ZoneTint) {
-    let tint = zone_tint(progress);
+/// The chase camera: its position, 18° above the stern with the hull at about
+/// 38% of the portrait width, and its view.
+fn chase_view(frame: &SplineFrame) -> (Vec3, Mat4) {
+    let eye = frame.position - frame.forward * 8.8 + frame.up * 2.9;
+    let target = frame.position + frame.forward * 14.5 + frame.up * 0.25;
+    // World up fails when the camera looks along it. As the course steepens,
+    // ease over to the course's own up, which never lines up with the view.
+    let level = Vec3::Y.cross(frame.forward).normalize_or(Vec3::X);
+    let course_up = frame.forward.cross(level);
+    let steep = ((frame.forward.y.abs() - 0.7) / 0.2).clamp(0.0, 1.0);
+    (eye, Mat4::look_at_rh(eye, target, Vec3::Y.lerp(course_up, steep).normalize()))
+}
+
+/// The background at `progress`, looking level and looking up: the scene's
+/// moods, with as much of the skin's own water colours as the scene asks for.
+fn background(scene: &Scene, skin: &SkinPack, progress: f32) -> ([f32; 3], [f32; 3]) {
+    let mood = scene.mood(progress);
+    let own = 1.0 - scene.skin_tint;
     let skin_fog = lerp_rgb(skin.surface_water_color, skin.abyss_water_color, progress);
-    let fog = lerp_rgb(skin_fog, tint.fog, 0.72);
+    let fog = lerp_rgb(skin_fog, mood.fog, own);
     let skin_sky = [
         (skin_fog[0] * 1.45 + 0.02).min(0.32),
         (skin_fog[1] * 1.55 + 0.06).min(0.55),
         (skin_fog[2] * 1.45 + 0.10).min(0.68),
     ];
-    let sky = lerp_rgb(skin_sky, tint.sky, 0.72);
-    (fog, sky, tint)
+    let sky = lerp_rgb(skin_sky, mood.sky, own);
+    (fog, sky)
 }
 
 fn build_volumetric_shafts(world: &WorldScene) -> Vec<FxVertex> {
     let mut verts = Vec::new();
+    if !world.scene.has_shafts() {
+        return verts;
+    }
     let shafts = 24usize;
     for i in 0..shafts {
         let t = (i as f32 + 0.5) / shafts as f32;
@@ -1780,14 +1903,13 @@ fn upload_single_pbr_mesh(
         contents: bytemuck::cast_slice(&prim.mesh.vertices),
         usage: wgpu::BufferUsages::VERTEX,
     });
-    let (sorted, sections) = if instances.is_empty() {
-        (Vec::new(), Vec::new())
-    } else {
-        section_indices(&prim.mesh.vertices, &prim.mesh.indices)
-    };
+    let models: Vec<Mat4> = instances.iter().map(|i| Mat4::from_cols_array_2d(&i.model)).collect();
+    let (sorted, copies) = place_copies(&prim.mesh.vertices, &prim.mesh.indices, &models);
+    // Sorting drops corners left over from the last whole triangle.
+    let indices = if sorted.is_empty() { &prim.mesh.indices } else { &sorted };
     let index_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("keel-mesh-ibo"),
-        contents: bytemuck::cast_slice(if sorted.is_empty() { &prim.mesh.indices } else { &sorted }),
+        contents: bytemuck::cast_slice(indices),
         usage: wgpu::BufferUsages::INDEX,
     });
 
@@ -1860,11 +1982,10 @@ fn upload_single_pbr_mesh(
     };
 
     GpuMesh {
-        sections,
-        models: instances.iter().map(|i| Mat4::from_cols_array_2d(&i.model)).collect(),
+        copies,
         vertex_buf,
         index_buf,
-        index_count: prim.mesh.indices.len() as u32,
+        index_count: indices.len() as u32,
         material_bg,
         static_instances,
     }
@@ -2343,11 +2464,300 @@ mod tests {
     #[test]
     fn water_colors_follow_the_five_zone_palette() {
         let skin = SkinPack::default();
-        let (surface, _, _) = water_colors(&skin, 0.1);
-        let (cathedral, _, _) = water_colors(&skin, 0.5);
-        let (vault, _, vault_tint) = water_colors(&skin, 0.9);
+        let ocean = Scene::deep_sea();
+        let (surface, _) = background(&ocean, &skin, 0.1);
+        let (cathedral, _) = background(&ocean, &skin, 0.5);
+        let (vault, _) = background(&ocean, &skin, 0.9);
         assert!(surface[1] > cathedral[1] && cathedral[2] > cathedral[1] * 2.0);
         assert!(vault[0] + vault[1] + vault[2] < cathedral[0] + cathedral[1] + cathedral[2]);
-        assert!(vault_tint.depth_glow[0] > 0.4);
+        assert!(ocean.mood(0.9).glow[0] > 0.4);
+    }
+
+    const EMPTY_SPACE: &str = r#"{
+        "track": { "points": [[0,0,0], [12,4,100], [-12,-4,200], [0,0,300]] },
+        "moods": [{ "at": 0, "fog": [0,0,0], "sky": [0,0,0] }]
+    }"#;
+
+    #[test]
+    fn empty_space_is_black_around_a_lit_ship() {
+        let skin = SkinPack::default();
+        let world = WorldScene::from_scene(&skin, Scene::from_json_str(EMPTY_SPACE).unwrap(), None).unwrap();
+        let mut session = KeelSession::with_world(skin, world);
+        session.engine.start(true);
+        session.engine.begin_ride();
+        session.engine.distance_mm = session.engine.track_length_mm / 2;
+        for kiosk in [false, true] {
+            let Ok(pixels) = KeelRenderer::headless_pixels(&session, 270, 480, kiosk) else {
+                assert!(std::env::var("CI").is_ok(), "No wgpu adapter available");
+                return;
+            };
+            // Between the gauges at the top and bottom of the picture.
+            let sky = |x: usize, y: usize| &pixels[(y * 270 + x) * 4..][..3];
+            for (x, y) in [(8, 120), (262, 120), (8, 330), (135, 100)] {
+                assert!(sky(x, y).iter().all(|&c| c <= 2), "kiosk {kiosk}: {:?} at {x},{y}", sky(x, y));
+            }
+            let lit = (120..360).flat_map(|y| (0..270).map(move |x| (x, y)))
+                .filter(|&(x, y)| sky(x, y).iter().any(|&c| c > 60)).count();
+            assert!(lit > 400, "kiosk {kiosk}: only {lit} lit pixels of the ship");
+        }
+    }
+
+    #[test]
+    fn a_steep_course_never_loses_the_picture() {
+        let skin = SkinPack::default();
+        // Just off vertical, the chase camera used to look exactly along the
+        // world's up axis, which has no answer for which way is up.
+        let blind = 23.3f32.atan2(2.65).to_degrees();
+        for pitch in [90.0, blind, 60.0, -60.0, -blind, -90.0f32] {
+            let (y, z) = pitch.to_radians().sin_cos();
+            let points: Vec<_> = (0..4).map(|i| [0.0, y * 100.0 * i as f32, z * 100.0 * i as f32]).collect();
+            let json = EMPTY_SPACE.replace("[[0,0,0], [12,4,100], [-12,-4,200], [0,0,300]]", &format!("{points:?}"));
+            let world = WorldScene::from_scene(&skin, Scene::from_json_str(&json).unwrap(), None).unwrap();
+            for step in 0..=1000 {
+                let view = chase_view(&world.track.sample_frame(step as f32 / 1000.0)).1;
+                assert!(view.is_finite(), "pitch {pitch} at {step}: {view}");
+                let right = view.row(0).truncate();
+                // The course is straight, so the picture must not roll either.
+                assert!(right.x.abs() > 0.999, "pitch {pitch} at {step}: {right}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_camera_stays_level_on_ordinary_courses() {
+        let track = keel_core::SplineTrack::default_dive_track();
+        for step in 0..=100 {
+            let frame = track.sample_frame(step as f32 / 100.0);
+            let (eye, view) = chase_view(&frame);
+            let target = frame.position + frame.forward * 14.5 + frame.up * 0.25;
+            assert_eq!(view, Mat4::look_at_rh(eye, target, Vec3::Y));
+        }
+    }
+
+    #[test]
+    fn staff_can_read_why_a_scene_was_refused() {
+        let skin = SkinPack::default();
+        let mut world = WorldScene::build_deep_sea(&skin);
+        world.problem = Some("scene.json: rock.glb is missing".into());
+        let mut session = KeelSession::with_world(skin, world);
+        assert_eq!(session.storage_warnings, ["scene.json: rock.glb is missing"]);
+        session.on_button(BUTTON_STAFF_MENU, true);
+        assert_eq!(session.staff_status, "scene.json: rock.glb is missing");
+    }
+
+    #[test]
+    fn staff_can_read_every_reason_whatever_else_is_wrong() {
+        let skin = SkinPack::default();
+        let long = format!("scene.json: {}wrong", "very ".repeat(30));
+        for fault in [None, Some("SKIN REFUSED: title_en"), Some("storage disabled: database"), Some(NO_DATA_DIR_REASON)] {
+            let mut world = WorldScene::build_deep_sea(&skin);
+            world.problem = Some(format!("{long}\nkelp.glb: indices are Float\nvault.glb: missing"));
+            let mut session = KeelSession::with_world(skin.clone(), world);
+            if let Some(fault) = fault {
+                session.disable_prizes(fault.into());
+            }
+            // Opening the menu, and then any action in it.
+            for button in [BUTTON_STAFF_MENU, BUTTON_LANG_TOGGLE, BUTTON_OK_BOOST, BUTTON_LEFT, BUTTON_RIGHT] {
+                session.on_button(button, true);
+                let drawn: serde_json::Value = serde_json::from_str(&session.overlay_commands(2160, 3840)).unwrap();
+                let texts: Vec<&str> = drawn.as_array().unwrap().iter()
+                    .filter(|op| op[0] == "text").map(|op| op[8].as_str().unwrap()).collect();
+                let all = texts.join(" ");
+                for reason in [long.as_str(), "kelp.glb: indices are Float", "vault.glb: missing"].into_iter().chain(fault) {
+                    assert!(all.contains(reason), "{fault:?}, button {button}: \"{reason}\" is not in {all}");
+                }
+                assert!(texts.iter().all(|t| t.chars().count() <= STAFF_STATUS_MAX_CHARS && !t.contains('\n')), "{texts:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_reason_is_drawn_once_and_the_menu_stays_on_the_screen() {
+        let skin = SkinPack::default();
+        let mut world = WorldScene::build_deep_sea(&skin);
+        world.problem = Some("kelp.glb: junk".into());
+        let mut session = KeelSession::with_world(skin.clone(), world);
+        session.on_button(BUTTON_STAFF_MENU, true);
+        assert_eq!(session.overlay_commands(2160, 3840).matches("kelp.glb: junk").count(), 1);
+
+        // Even hundreds of warnings leave the gauges below the menu alone.
+        session.storage_warnings = (0..300).map(|i| format!("PRIZE TIER {i} HAS NO STOCK")).collect();
+        let drawn: serde_json::Value = serde_json::from_str(&session.overlay_commands(2160, 3840)).unwrap();
+        let bottom = drawn.as_array().unwrap().iter().filter(|op| op[0] == "rect" && op[2] == 691)
+            .map(|op| op[2].as_i64().unwrap() + op[4].as_i64().unwrap()).max().unwrap();
+        assert!(bottom < 3072, "the staff menu ends at {bottom}");
+        assert!(session.overlay_commands(2160, 3840).contains("MORE"), "the rest is counted");
+    }
+
+    #[test]
+    fn every_reason_is_logged() {
+        const CHILD: &str = "KEEL_TEST_LOGS_REASONS";
+        if std::env::var(CHILD).is_ok() {
+            let skin = SkinPack::default();
+            let mut world = WorldScene::build_deep_sea(&skin);
+            world.problem = Some("scene.json: rock.glb: junk\nkelp.glb: missing".into());
+            KeelSession::with_world(skin, world);
+            return;
+        }
+        let run = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "renderer::tests::every_reason_is_logged", "--nocapture"])
+            .env(CHILD, "1").output().unwrap();
+        let log = String::from_utf8_lossy(&run.stderr);
+        for reason in ["scene.json: rock.glb: junk", "kelp.glb: missing"] {
+            assert!(log.contains(reason), "{reason} is not in the log: {log}");
+        }
+    }
+
+    /// `None` without a GPU on the build server.
+    fn picture(session: &KeelSession, kiosk: bool) -> Option<Vec<u8>> {
+        match KeelRenderer::headless_pixels(session, 270, 480, kiosk) {
+            Ok(pixels) => Some(pixels),
+            Err(e) if e.contains("No wgpu adapter available") && std::env::var("CI").is_ok() => None,
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    fn largest_difference(a: &[u8], b: &[u8]) -> u8 {
+        a.iter().zip(b).map(|(x, y)| x.abs_diff(*y)).max().unwrap()
+    }
+
+    /// The start of a black course whose light shafts are `here` until 90% and `later` at the end.
+    fn black_world(here: f32, later: f32) -> KeelSession {
+        let mood = |at: f32, shafts: f32| format!(r#"{{ "at": {at}, "fog": [0,0,0], "sky": [0,0,0], "shafts": {shafts} }}"#);
+        let json = format!(
+            r#"{{ "track": {{ "straight": 575 }}, "moods": [{}, {}, {}] }}"#,
+            mood(0.0, here), mood(0.9, here), mood(1.0, later)
+        );
+        let skin = SkinPack::default();
+        let world = WorldScene::from_scene(&skin, Scene::from_json_str(&json).unwrap(), None).unwrap();
+        KeelSession::with_world(skin, world)
+    }
+
+    #[test]
+    fn a_long_warning_wraps_and_keeps_every_word() {
+        let words = "kelp.glb: ".to_string() + &"wrong ".repeat(40);
+        let lines = wrap_staff_line(words.trim());
+        assert_eq!(lines.join(" "), words.trim());
+        assert!(lines.len() == 3 && lines.iter().all(|l| l.chars().count() <= STAFF_STATUS_MAX_CHARS), "{lines:?}");
+        // One word of 200 letters, Arabic text, and more than four lines.
+        let name = "م".repeat(200);
+        assert_eq!(wrap_staff_line(&name).concat(), name);
+        let endless = wrap_staff_line(&"wrong ".repeat(400));
+        assert!(endless.len() == STAFF_WARNING_LINES && endless[3].ends_with("..."), "{endless:?}");
+        assert!(wrap_staff_line("").is_empty());
+    }
+
+    /// Kiosk draw calls for a rock `size` metres across in its file, two sizes
+    /// ahead of a camera that looks along the course.
+    fn rock_draws(size: f32, scale: f32, extra: &[Mat4]) -> (usize, usize) {
+        let world = ball_world(size, scale).world;
+        let rock = &world.meshes.last().unwrap().mesh;
+        let model = Mat4::from_translation(Vec3::Z * 20.0) * Mat4::from_scale(Vec3::splat(scale));
+        let models: Vec<Mat4> = std::iter::once(model).chain(extra.iter().copied()).collect();
+        let (sorted, copies) = place_copies(&rock.vertices, &rock.indices, &models);
+        assert_eq!(sorted.len(), rock.indices.len());
+        // Every copy still draws each triangle once, in unbroken order.
+        for copy in &copies {
+            let mut next = 0;
+            for section in &copy.sections {
+                assert_eq!(section.indices.start, next);
+                next = section.indices.end;
+            }
+            assert_eq!(next as usize, sorted.len());
+        }
+        let camera = Mat4::perspective_rh(54f32.to_radians(), 9.0 / 16.0, 0.25, 95.0)
+            * Mat4::look_at_rh(Vec3::ZERO, Vec3::Z, Vec3::Y);
+        let drawn: Vec<_> = visible_sections(&copies, camera).collect();
+        (drawn.iter().filter(|(copy, _)| *copy == 0).count(), drawn.len())
+    }
+
+    #[test]
+    fn a_scaled_rock_costs_as_many_draws_as_a_rock_of_that_size() {
+        assert_eq!(rock_draws(10.0, 1.0, &[]).0, 2);
+        for (size, scale) in [(1000.0, 0.01), (10_000.0, 0.001), (0.1, 100.0), (0.01, 1000.0)] {
+            assert_eq!(rock_draws(size, scale, &[]).0, 2, "{size} m at {scale}");
+        }
+        // A large rock is still cut, whatever its file says.
+        assert_eq!(rock_draws(60.0, 1.0, &[]).0, rock_draws(0.6, 100.0, &[]).0);
+        assert!(rock_draws(60.0, 1.0, &[]).0 >= 5);
+        // A huge copy of the same model elsewhere does not make the small one cost more.
+        let huge = Mat4::from_translation(Vec3::Z * -5000.0) * Mat4::from_scale(Vec3::splat(100.0));
+        assert_eq!(rock_draws(10.0, 1.0, &[huge]), (2, 2));
+    }
+
+    #[test]
+    fn zero_shafts_draw_none_even_when_a_later_mood_has_some() {
+        for kiosk in [false, true] {
+            let shot = |here, later| picture(&black_world(here, later), kiosk);
+            let (Some(none), Some(later), Some(faint), Some(some)) =
+                (shot(0.0, 0.0), shot(0.0, 0.3), shot(0.01, 0.3), shot(0.28, 0.3)) else { return };
+            assert_eq!(largest_difference(&none, &later), 0, "kiosk {kiosk}: shafts of 0 are visible");
+            let (faint, some) = (largest_difference(&none, &faint), largest_difference(&none, &some));
+            assert!(faint <= 4, "kiosk {kiosk}: shafts jump in by {faint} at 0.01");
+            assert!(some > 20, "kiosk {kiosk}: shafts of 0.28 are gone ({some})");
+        }
+    }
+
+    /// A rough stone ball `size` across in its own file, standing in the world at `scale`.
+    fn ball_world(size: f32, scale: f32) -> KeelSession {
+        let mut ball = keel_core::MeshData::empty();
+        let n = 64usize;
+        let at = |i: usize, k: usize| {
+            let (a, b) = (i as f32 / n as f32 * std::f32::consts::PI, k as f32 / n as f32 * std::f32::consts::TAU);
+            Vec3::new(a.sin() * b.cos(), a.sin() * b.sin(), a.cos()) * size / 2.0
+        };
+        for i in 0..n {
+            for k in 0..n {
+                ball.push_tri(at(i, k), at(i + 1, k), at(i + 1, k + 1), [1.0; 3], 0.0);
+                ball.push_tri(at(i, k), at(i + 1, k + 1), at(i, k + 1), [1.0; 3], 0.0);
+            }
+        }
+        for (i, v) in ball.vertices.iter_mut().enumerate() {
+            v.uv = [[0.0, 0.0], [0.1, 0.0], [0.1, 0.1]][i % 3];
+        }
+        let mut session = black_world(0.0, 0.0);
+        let ahead = session.world.track.sample_frame(session.active_progress()).position + Vec3::new(0.0, 4.0, 16.0);
+        session.world.static_instances.push(keel_core::SceneInstance {
+            mesh_id: session.world.meshes.len(),
+            model: Mat4::from_translation(ahead) * Mat4::from_scale(Vec3::splat(scale)),
+        });
+        session.world.meshes.push(PbrPrimitiveMesh {
+            mesh: ball,
+            material: keel_core::PbrMaterialData {
+                metallic_factor: 0.0,
+                roughness_factor: 0.9,
+                base_color_tex: Some(TextureData::solid([255; 4])),
+                ..Default::default()
+            },
+        });
+        session
+    }
+
+    #[test]
+    fn a_scaled_model_keeps_its_grain_in_real_metres() {
+        for kiosk in [false, true] {
+            let Some(own) = picture(&ball_world(10.0, 1.0), kiosk) else { return };
+            let empty = picture(&black_world(0.0, 0.0), kiosk).unwrap();
+            assert!(largest_difference(&own, &empty) > 40, "kiosk {kiosk}: the ball is not in the picture");
+            for (size, scale) in [(1000.0, 0.01), (10_000.0, 0.001), (0.1, 100.0)] {
+                let scaled = picture(&ball_world(size, scale), kiosk).unwrap();
+                let far_off = own.chunks(4).zip(scaled.chunks(4)).filter(|(a, b)| largest_difference(a, b) > 3).count();
+                println!("kiosk {kiosk}, {size} m at {scale}: {far_off} pixels, most {}", largest_difference(&own, &scaled));
+                assert!(far_off < 130, "kiosk {kiosk}, {size} m at {scale}: {far_off} pixels of {} differ", 270 * 480);
+            }
+        }
+    }
+
+    #[test]
+    fn a_picture_or_mesh_the_gpu_cannot_take_does_not_stop_the_kiosk() {
+        for kiosk in [false, true] {
+            let mut session = black_world(0.0, 0.0);
+            let hull = session.world.sub_mesh_ids[0];
+            session.world.meshes[hull].material.base_color_tex =
+                Some(TextureData { width: 40_000, height: 1, rgba: vec![200; 160_000] });
+            let mut torn = ball_world(4.0, 1.0);
+            torn.world.meshes.last_mut().unwrap().mesh.indices.truncate(3 * 64 + 1);
+            if picture(&session, kiosk).is_none() || picture(&torn, kiosk).is_none() { return }
+        }
     }
 }

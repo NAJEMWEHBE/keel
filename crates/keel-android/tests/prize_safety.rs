@@ -364,3 +364,34 @@ fn failed_db_open_with_zero_stock_and_cap_never_awards() {
 
     let _ = std::fs::remove_file(&blocker);
 }
+
+/// The way the kiosk starts: a folder of models, one of them damaged.
+#[test]
+fn a_damaged_model_gives_the_ocean_and_a_readable_reason() {
+    let n = TEMP_SEQ.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("keel-android-damaged-{}-{n}", std::process::id()));
+    let models = dir.join("models");
+    std::fs::create_dir_all(&models).unwrap();
+    // One node that is its own child. Reading it used to overflow the stack.
+    std::fs::write(
+        models.join("rock.glb"),
+        r#"{"asset":{"version":"2.0"},"scenes":[{"nodes":[0]}],"nodes":[{"children":[0]}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        models.join("scene.json"),
+        r#"{"track":{"straight":200},"models":[{"file":"rock.glb","at":[0,0,20]}],
+            "moods":[{"at":0,"fog":[0,0,0],"sky":[0,0,0]}]}"#,
+    )
+    .unwrap();
+    // Alone, and together with a skin that is refused.
+    for skin in [None, Some("{}")] {
+        let mut handle = AndroidAppHandle::with_storage(1080, 1920, skin, &dir, Some(&models));
+        assert_eq!(handle.session.world.scene, keel_core::Scene::deep_sea());
+        handle.session.on_button(keel_render::renderer::BUTTON_STAFF_MENU, true);
+        let menu = handle.session.overlay_commands(2160, 3840);
+        assert!(menu.contains("rock.glb") && menu.contains("inside itself"), "skin {skin:?}: {menu}");
+        assert_eq!(skin.is_some(), menu.contains("SKIN REFUSED"), "skin {skin:?}: {menu}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

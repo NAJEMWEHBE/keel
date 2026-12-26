@@ -1,3 +1,4 @@
+use crate::model_check;
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use std::path::Path;
@@ -185,18 +186,21 @@ impl MeshData {
     }
 
     /// Loads a glTF 2.0 / `.glb` file preserving node transforms, UVs, tangents, and embedded PBR textures.
+    /// Data kept outside the model must be a plain file beside it.
     pub fn load_gltf_pbr(path: &Path) -> Result<Vec<PbrPrimitiveMesh>, String> {
-        let (doc, buffers, images) =
-            gltf::import(path).map_err(|e| format!("gltf import failed: {e}"))?;
+        // Known faults are refused by name. This guard is for the next one:
+        // a kiosk has nobody to restart it.
+        std::panic::catch_unwind(|| Self::read_gltf_pbr(path))
+            .unwrap_or_else(|_| Err("the model is damaged in a way keel does not know".into()))
+    }
+
+    fn read_gltf_pbr(path: &Path) -> Result<Vec<PbrPrimitiveMesh>, String> {
+        let model_check::Model { document: doc, buffers, images } = model_check::open(path)?;
+        let mut size = model_check::Size::default();
         let mut results = Vec::new();
 
         // Collect all nodes with their accumulated world transforms
-        let mut mesh_nodes: Vec<(usize, Mat4)> = Vec::new();
-        if let Some(scene) = doc.default_scene().or_else(|| doc.scenes().next()) {
-            for node in scene.nodes() {
-                collect_node_transforms(node, Mat4::IDENTITY, &mut mesh_nodes);
-            }
-        }
+        let mut mesh_nodes = model_check::placed_meshes(&doc)?;
         // Fallback if scene graph had no mesh nodes
         if mesh_nodes.is_empty() {
             for mesh in doc.meshes() {
@@ -220,6 +224,7 @@ impl MeshData {
                         primitive.mode()
                     ));
                 }
+                model_check::check_primitive(&primitive, &buffers, &mut size)?;
                 let reader = primitive.reader(|b| Some(&buffers[b.index()]));
                 let Some(positions) = reader.read_positions() else {
                     continue;
@@ -265,6 +270,9 @@ impl MeshData {
                 let mut vertices = Vec::with_capacity(vert_count);
                 for (i, &pos) in pos_vec.iter().enumerate() {
                     let p = world_mat.transform_point3(Vec3::from_array(pos));
+                    if !p.is_finite() {
+                        return Err(format!("POSITION {i} is not a place: {p}"));
+                    }
                     let n = (normal_mat * Vec3::from_array(norm_vec.get(i).copied().unwrap_or([0.0, 1.0, 0.0])))
                         .normalize_or_zero();
                     let n = if n.length_squared() < 1e-6 { Vec3::Y } else { n };
@@ -459,17 +467,6 @@ impl MeshData {
     }
 }
 
-fn collect_node_transforms(node: gltf::Node, parent: Mat4, out: &mut Vec<(usize, Mat4)>) {
-    let local = Mat4::from_cols_array_2d(&node.transform().matrix());
-    let world = parent * local;
-    if let Some(mesh) = node.mesh() {
-        out.push((mesh.index(), world));
-    }
-    for child in node.children() {
-        collect_node_transforms(child, world, out);
-    }
-}
-
 fn decode_gltf_image(img: Option<&gltf::image::Data>) -> Option<TextureData> {
     let data = img?;
     let pixel_count = (data.width as usize).checked_mul(data.height as usize)?;
@@ -557,6 +554,26 @@ fn compute_mesh_tangents(vertices: &mut [Vertex], indices: &[u32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_model_cannot_pull_in_files_from_outside_its_folder() {
+        let inside = write_test_gltf("outside", 2, 4);
+        assert!(MeshData::load_gltf_pbr(&inside).is_ok(), "a plain file beside the model is fine");
+        let json = std::fs::read_to_string(&inside).unwrap();
+        let folder = inside.parent().unwrap().file_name().unwrap().to_str().unwrap();
+        let absolute = inside.with_file_name("mesh.bin").to_str().unwrap().replace('\\', "/");
+        for uri in [
+            format!("../{folder}/mesh.bin"),
+            format!("%2e%2e/{folder}/mesh.bin"),
+            format!("..%2f{folder}%2Fmesh.bin"),
+            absolute.clone(),
+            format!("file://{absolute}"),
+        ] {
+            std::fs::write(&inside, json.replace("mesh.bin", &uri)).unwrap();
+            let error = MeshData::load_gltf_pbr(&inside).err().unwrap_or_else(|| panic!("{uri} was read"));
+            assert!(error.contains("outside its folder"), "{uri}: {error}");
+        }
+    }
 
     fn write_test_gltf(name: &str, bad_index: u32, mode: u32) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("keel-gltf-test-{name}"));

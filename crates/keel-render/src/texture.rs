@@ -13,8 +13,32 @@ pub(crate) fn mip_levels(width: u32, height: u32) -> u32 {
     u32::BITS - width.max(height).max(1).leading_zeros()
 }
 
-/// Grain tiles per UV unit for a rough, non-metal, textured surface.
-/// `0.0` leaves the surface alone.
+/// Halves an RGBA picture until neither side is longer than `most`.
+fn shrink_to(most: u32, [mut width, mut height]: [u32; 2], rgba: &[u8]) -> ([u32; 2], Vec<u8>) {
+    let mut texels = rgba.to_vec();
+    while width.max(height) > most.max(1) {
+        let (w, h) = ((width / 2).max(1), (height / 2).max(1));
+        let at = |x: u32, y: u32, c: usize| {
+            let (x, y) = (x.min(width - 1) as usize, y.min(height - 1) as usize);
+            texels[(y * width as usize + x) * 4 + c] as u32
+        };
+        let mut half = Vec::with_capacity(w as usize * h as usize * 4);
+        for y in 0..h {
+            for x in 0..w {
+                half.extend((0..4).map(|c| {
+                    let sum = at(x * 2, y * 2, c) + at(x * 2 + 1, y * 2, c)
+                        + at(x * 2, y * 2 + 1, c) + at(x * 2 + 1, y * 2 + 1, c);
+                    ((sum + 2) / 4) as u8
+                }));
+            }
+        }
+        (width, height, texels) = (w, h, half);
+    }
+    ([width, height], texels)
+}
+
+/// Grain tiles per UV unit for a rough, non-metal, textured surface, before
+/// the scale a scene places it at. `0.0` leaves the surface alone.
 pub(crate) fn grain_tiles(prim: &PbrPrimitiveMesh) -> f32 {
     let m = &prim.material;
     if m.base_color_tex.is_none() || m.metallic_factor > 0.1 || m.roughness_factor < 0.6 {
@@ -169,6 +193,13 @@ impl TextureLoader {
         let needed = data.width as usize * data.height as usize * 4;
         if needed == 0 || data.rgba.len() < needed {
             return self.upload_texels(device, queue, [1, 1], &[255; 4], format);
+        }
+        let most = device.limits().max_texture_dimension_2d;
+        if data.width.max(data.height) > most {
+            let (size, texels) = shrink_to(most, [data.width, data.height], &data.rgba);
+            eprintln!("a {} x {} picture is too large for this GPU, so it is drawn at {} x {}",
+                data.width, data.height, size[0], size[1]);
+            return self.upload_texels(device, queue, size, &texels, format);
         }
         self.upload_texels(device, queue, [data.width, data.height], &data.rgba, format)
     }
