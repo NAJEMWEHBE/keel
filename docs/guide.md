@@ -90,7 +90,7 @@ cargo run -p demo-rider -- --models examples/lumen --skin examples/lumen/skin.js
 
 Finish a ride, press **M** for the staff menu, then **Enter** to export CSV and JSON reports to `../ride-data/reports/`. Press **M** again to close the menu. In that menu, **Left** restocks prizes and **Right** starts a new event.
 
-With `--data-dir`, keel stores rides, the leaderboard and the prize journal in `keel.db`. Without it, desktop results last only for the current session. Android uses the app’s private files directory.
+With `--data-dir`, keel stores rides, the leaderboard and the prize journal in `keel.db`. Without it, desktop results last only for the current session and prizes stay off. Android uses the app’s private files directory.
 
 ## Inside the engine
 

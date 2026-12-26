@@ -5,7 +5,7 @@
 //! its prize slot, leaderboard, ride count, best time and next player id from
 //! the database, so a reboot or a crash restores the exact kiosk state.
 
-use keel_core::{LeaderboardEntry, PrizeSlot, RideEngine, SkinPack};
+use keel_core::{LeaderboardEntry, PrizeSlot, PrizeTierConfig, RideEngine, SkinPack};
 use keel_db::{EventStats, KeelDb, NewRide, PrizeTier, RideOutcome};
 use std::path::{Path, PathBuf};
 
@@ -93,6 +93,41 @@ fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
+/// Appends `warning` only if an identical line is not already present.
+pub(crate) fn push_warning_once(warnings: &mut Vec<String>, warning: String) {
+    if !warnings.contains(&warning) {
+        warnings.push(warning);
+    }
+}
+
+/// Logs the full error detail to stderr and returns only the plain `label`
+/// for staff display, so paths, tier ids, and raw storage errors never appear
+/// on screen.
+pub fn staff_error_label(label: &str, detail: impl std::fmt::Display) -> String {
+    eprintln!("{label}: {detail}");
+    label.to_string()
+}
+
+/// Picks and awards the best (strictest `max_time_ms`) qualifying tier
+/// configured with `stock > 0` that `try_award` accepts. Both the SQLite
+/// store and the in-memory store share this function so they always make the
+/// same decision for the same input.
+pub(crate) fn award_best_tier(
+    skin: &SkinPack,
+    elapsed_ms: u64,
+    mut try_award: impl FnMut(&PrizeTierConfig) -> Result<bool, String>,
+) -> Result<Option<String>, String> {
+    for cfg in skin.prize_tiers_best_first() {
+        if cfg.stock == 0 || elapsed_ms > cfg.max_time_ms {
+            continue;
+        }
+        if try_award(cfg)? {
+            return Ok(Some(cfg.id.clone()));
+        }
+    }
+    Ok(None)
+}
+
 impl SessionStorage {
     /// Opens `<data_dir>/keel.db`, makes sure an event is active, and syncs
     /// the skin's prize tiers and today's prize day into it. Problems that do
@@ -128,7 +163,28 @@ impl SessionStorage {
     /// Upserts the skin's prize tiers into the active event and opens
     /// today's prize day for each of them.
     pub fn sync_tiers(&mut self, skin: &SkinPack, now_ms: u64, warnings: &mut Vec<String>) {
-        for cfg in &skin.prize_tiers {
+        for (idx, cfg) in skin.prize_tiers.iter().enumerate() {
+            let num = idx + 1;
+            if cfg.max_time_ms == 0 {
+                push_warning_once(
+                    warnings,
+                    staff_error_label(
+                        &format!("PRIZE TIER {num} HAS ZERO TIME"),
+                        format_args!("tier {:?} skipped", cfg.id),
+                    ),
+                );
+                continue;
+            }
+            if cfg.stock == 0 {
+                push_warning_once(
+                    warnings,
+                    staff_error_label(
+                        &format!("PRIZE TIER {num} HAS NO STOCK"),
+                        format_args!("tier {:?} awards disabled", cfg.id),
+                    ),
+                );
+                continue;
+            }
             let tier = PrizeTier {
                 event_id: self.event_id.clone(),
                 id: cfg.id.clone(),
@@ -140,7 +196,13 @@ impl SessionStorage {
                 day_limit: cfg.day_limit,
             };
             if let Err(e) = self.db.upsert_prize_tier(&tier) {
-                warnings.push(format!("prize tier {:?} kept as stored: {e}", cfg.id));
+                push_warning_once(
+                    warnings,
+                    staff_error_label(
+                        &format!("PRIZE TIER {num} KEPT AS STORED"),
+                        format_args!("tier {:?}: {e}", cfg.id),
+                    ),
+                );
             }
         }
         self.roll_day(skin, now_ms, warnings);
@@ -150,20 +212,32 @@ impl SessionStorage {
     /// already counting (or a clock that went back) is left untouched.
     pub fn roll_day(&mut self, skin: &SkinPack, now_ms: u64, warnings: &mut Vec<String>) {
         let day = utc_day_key(now_ms);
-        for cfg in &skin.prize_tiers {
+        for (idx, cfg) in skin.prize_tiers.iter().enumerate() {
+            if cfg.max_time_ms == 0 || cfg.stock == 0 {
+                continue;
+            }
+            let num = idx + 1;
             if let Err(e) = self.db.record_day_rollover(&self.event_id, &cfg.id, &day, now_ms)
                 && !matches!(e, keel_db::DbError::NotFound(_))
             {
-                warnings.push(format!("prize day for {:?}: {e}", cfg.id));
+                push_warning_once(
+                    warnings,
+                    staff_error_label(
+                        &format!("PRIZE TIER {num}: NEW DAY NOT OPENED"),
+                        format_args!("tier {:?}: {e}", cfg.id),
+                    ),
+                );
             }
         }
     }
 
-    /// The first skin tier that exists in this event (the HUD's prize slot).
+    /// The best active skin tier (strictest `max_time_ms`, configured `stock > 0`)
+    /// that exists in this event.
     fn primary_tier<'a>(&self, skin: &'a SkinPack) -> Option<&'a str> {
         let stored = self.db.prize_tiers(&self.event_id).ok()?;
-        skin.prize_tiers
-            .iter()
+        skin.prize_tiers_best_first()
+            .into_iter()
+            .filter(|t| t.stock > 0)
             .map(|t| t.id.as_str())
             .find(|id| stored.iter().any(|s| s.id == *id))
     }
@@ -193,7 +267,7 @@ impl SessionStorage {
             }
             None => {
                 engine.prize = PrizeSlot::new(0, false, 0);
-                engine.stocked = false;
+                engine.stocked = !skin.prize_tiers.is_empty();
             }
         }
         Ok(())
@@ -241,8 +315,9 @@ impl SessionStorage {
         self.db.record_ride(&ride).map_err(err)
     }
 
-    /// Tries each qualifying tier in skin order; the first award wins.
-    /// `UNIQUE(ride_id)` in the journal makes a second award impossible.
+    /// Tries each qualifying tier from best (strictest `max_time_ms`) to
+    /// easiest; the first available award wins. `UNIQUE(ride_id)` in the
+    /// journal makes a second award impossible.
     pub fn award(
         &mut self,
         skin: &SkinPack,
@@ -251,25 +326,24 @@ impl SessionStorage {
         now_ms: u64,
     ) -> Result<Option<String>, String> {
         let day = utc_day_key(now_ms);
-        for cfg in &skin.prize_tiers {
-            if elapsed_ms > cfg.max_time_ms {
-                continue;
-            }
+        award_best_tier(skin, elapsed_ms, |cfg| {
             match self
                 .db
                 .record_prize_award(&self.event_id, &cfg.id, ride_id, &day, now_ms)
             {
-                Ok(true) => return Ok(Some(cfg.id.clone())),
-                Ok(false) | Err(keel_db::DbError::NotFound(_)) => {}
-                Err(e) => return Err(err(e)),
+                Ok(awarded) => Ok(awarded),
+                Err(keel_db::DbError::NotFound(_)) => Ok(false),
+                Err(e) => Err(err(e)),
             }
-        }
-        Ok(None)
+        })
     }
 
     pub fn restock(&mut self, skin: &SkinPack, now_ms: u64) -> Result<(), String> {
         let day = utc_day_key(now_ms);
         for cfg in &skin.prize_tiers {
+            if cfg.stock == 0 || cfg.max_time_ms == 0 {
+                continue;
+            }
             match self.db.record_restock(&self.event_id, &cfg.id, &day, now_ms) {
                 Ok(_) | Err(keel_db::DbError::NotFound(_)) => {}
                 Err(e) => return Err(err(e)),
