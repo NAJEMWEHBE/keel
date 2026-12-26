@@ -1,6 +1,7 @@
 pub mod renderer;
 pub mod storage;
 pub mod text;
+mod texture;
 #[cfg(feature = "desktop")]
 pub mod desktop;
 

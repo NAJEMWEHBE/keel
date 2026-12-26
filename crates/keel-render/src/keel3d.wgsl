@@ -10,7 +10,7 @@ struct CameraUniform {
 struct MaterialUniform {
     base_color: vec4<f32>,         // rgba
     emissive_and_metal: vec4<f32>, // rgb = emissive factor, w = metallic
-    roughness_and_flags: vec4<f32>, // x = roughness, y = has_normal_map, z = has_emissive_map, w = unused
+    roughness_and_flags: vec4<f32>, // x = roughness, y = has_normal_map, z = has_emissive_map, w = grain tiles per uv unit
 };
 
 @group(0) @binding(0)
@@ -26,6 +26,8 @@ var normal_tex: texture_2d<f32>;
 var emissive_tex: texture_2d<f32>;
 @group(1) @binding(4)
 var mat_sampler: sampler;
+@group(1) @binding(5)
+var grain_tex: texture_2d<f32>;
 
 struct VertexIn {
     @location(0) position: vec3<f32>,
@@ -58,6 +60,19 @@ fn caustic_wave(p: vec2<f32>, t: f32) -> f32 {
     let b = cos(p.y * 0.51 - t * 0.95 + sin(p.x * 0.31 + t * 0.72));
     let ridge = 1.0 - abs(a + b) * 0.5;
     return pow(clamp(ridge, 0.0, 1.0), 5.0);
+}
+
+// Water stays clear for the first metres, so the hero and nearby scenery keep
+// their full contrast. Beyond that the haze builds a little faster.
+fn haze_metres(dist: f32) -> f32 {
+    return max(dist - 10.0, 0.0) * 1.3;
+}
+
+// Fine stone grain for surfaces larger than their texture can cover. Its mips
+// settle on mid grey, so it fades out with distance instead of shimmering.
+fn grain(uv: vec2<f32>) -> f32 {
+    let tiles = mat.roughness_and_flags.w;
+    return 1.0 + (textureSample(grain_tex, mat_sampler, uv * tiles).r - 0.5) * 1.1 * min(tiles, 1.0);
 }
 
 @vertex
@@ -141,7 +156,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         emissive_rgb = emissive_rgb + em_sample * mat.emissive_and_metal.rgb * 2.55;
     }
 
-    let lit = diffuse + specular + rim + caustics + shafts + emissive_rgb;
+    let lit = (diffuse + specular + rim + caustics + shafts) * grain(in.uv) + emissive_rgb;
 
     // Deep cathedral volumetric depth fog (moody navy-teal, never milky)
     let view_y = clamp(-view_dir.y * 0.5 + 0.5, 0.0, 1.0);
@@ -149,7 +164,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let depth_glow = cam.zone_fx.rgb * pow(1.0 - view_y, 3.0) * 0.24;
     let water_fog = mix(cam.fog_color.rgb, cam.sky_fog_color.rgb, pow(view_y, 1.5)) + depth_glow;
     let density = cam.sky_fog_color.w;
-    let fog_factor = clamp(1.0 - exp(-dist * density), 0.0, 0.96);
+    let fog_factor = clamp(1.0 - exp(-haze_metres(dist) * density), 0.0, 0.96);
     let final_rgb = mix(lit, water_fog, fog_factor);
 
     // Filmic ACES-like shoulder preserving deep blacks and bright amber emissives
@@ -196,7 +211,7 @@ fn vs_mobile(v: VertexIn, inst: InstanceIn) -> LitVertex {
     let y = clamp(0.5 - dir.y * 0.5, 0.0, 1.0);
     let fog = mix(cam.fog_color.rgb, cam.sky_fog_color.rgb, y * sqrt(y))
         + cam.zone_fx.rgb * (1.0 - y) * (1.0 - y) * (1.0 - y) * 0.24;
-    let trans = exp(-dist * cam.sky_fog_color.w);
+    let trans = exp(-haze_metres(dist) * cam.sky_fog_color.w);
     var out: LitVertex;
     out.clip_pos = cam.view_proj * p;
     out.uv = v.uv;
@@ -213,8 +228,9 @@ fn fs_mobile(in: LitVertex) -> @location(0) vec4<f32> {
     let emission = textureSample(emissive_tex, mat_sampler, in.uv).rgb * mat.emissive_and_metal.rgb;
     let wave = abs(fract(in.water.xy + 0.12 * sin(in.water.yx * 6.28)) - 0.5);
     let ridge = max(0.0, 1.0 - 8.0 * abs(wave.x + wave.y - 0.5));
-    let c = base * in.diffuse + in.fill + emission * (in.water.w * 2.55)
-        + vec3<f32>(0.22, 0.66, 0.86) * ridge * ridge * in.water.z;
+    // Grain shapes the light on the surface, and fades with it into the haze.
+    let c = (base * in.diffuse + in.fill + vec3<f32>(0.22, 0.66, 0.86) * ridge * ridge * in.water.z)
+        * mix(1.0, grain(in.uv), in.water.w) + emission * (in.water.w * 2.55);
     let film = clamp((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
     // Fragment position.w is reciprocal clip w. End the fade before the
     // 95 m clip plane, in exactly the same linear color as the clear.

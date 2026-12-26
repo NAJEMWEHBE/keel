@@ -67,6 +67,18 @@ With `--data-dir`, keel stores rides, the leaderboard and the prize journal in `
 
 To capture the sample without opening a window, append `--shot ride.png` to the [quick start](../README.md#try-the-ride) command. This renders a 540 × 960 portrait frame in memory without saving a ride.
 
+Add `--kiosk` to see the Android picture at its 972 × 1728 scene size, and `--at 0.5` to jump to any point on the course from 0 to 1.
+
+```sh
+cargo run -p demo-rider -- --models examples/lumen --skin examples/lumen/skin.json --kiosk --at 0.5 --shot kiosk.png
+```
+
+### Keep surfaces sharp
+
+Rough, non-metal materials with a color texture get fine stone grain up close, sized in real meters, so a small texture can cover a long course. Set roughness below 0.6 or metalness above 0.1 to leave a material smooth.
+
+keel has one light and no live shadows. Bake scenery shadows into the color texture. The light comes from `(0.22, 0.96, 0.16)` with Y up.
+
 ### Check the ride rules
 
 Run `cargo test --workspace` with Node.js 18 or newer on your path. To run just the [parity tests](../crates/keel-core/tests/rattle_parity.rs), use `cargo test -p keel-core --test rattle_parity`. The long test compares 21 fields per reply across 100,000 commands against the [JavaScript reference](../rattle-brain/reference.mjs).
