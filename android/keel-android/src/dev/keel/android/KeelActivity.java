@@ -41,7 +41,7 @@ public final class KeelActivity extends Activity implements SurfaceHolder.Callba
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        skin = asset("skin.json", "{}");
+        skin = asset("skin.json", null);
         modelsDir = new File(getFilesDir(), "models");
         startModelExtraction();
         ble = new BleCadenceClient(this, this);
